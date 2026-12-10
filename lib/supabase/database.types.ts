@@ -1,4 +1,4 @@
-import type { Category, Offer, RequestStatus } from '@/lib/db/types'
+import type { Category, ConversationMessageType, IntentType, Offer, RequestStatus } from '@/lib/db/types'
 
 type Table<Row, Insert> = {
   Row: Row
@@ -25,6 +25,11 @@ export interface Database {
           currency: string
           description: string | null
           status: RequestStatus
+          intent_type: IntentType
+          initial_offer_amount: number
+          has_trade_sweetener: boolean
+          trade_sweetener_desc: string | null
+          deadline_at: string | null
           created_at: string
           updated_at: string
         },
@@ -37,6 +42,11 @@ export interface Database {
           currency?: string
           description?: string | null
           status?: RequestStatus
+          intent_type?: IntentType
+          initial_offer_amount?: number
+          has_trade_sweetener?: boolean
+          trade_sweetener_desc?: string | null
+          deadline_at?: string | null
         }
       >
       offers: Table<
@@ -79,14 +89,31 @@ export interface Database {
           conversation_id: string
           sender_id: string
           body: string
+          message_type: ConversationMessageType
+          metadata: Record<string, unknown>
           created_at: string
           read_at: string | null
         },
-        { conversation_id: string; sender_id: string; body: string }
+        {
+          conversation_id: string
+          sender_id: string
+          body: string
+          message_type?: ConversationMessageType
+          metadata?: Record<string, unknown>
+        }
       >
     }
     Views: Record<string, never>
-    Functions: Record<string, never>
+    Functions: {
+      get_request_offer_counts: {
+        Args: { request_ids: string[] }
+        Returns: { request_id: string; offer_count: number }[]
+      }
+      accept_marketplace_offer: {
+        Args: { target_request_id: string; target_offer_id: string }
+        Returns: undefined
+      }
+    }
     Enums: {
       request_status: RequestStatus
       offer_status: Offer['status']

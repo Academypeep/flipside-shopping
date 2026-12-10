@@ -1,139 +1,129 @@
-# Flipside Marketplace — Production Readiness Audit & Architectural Review
+# Flipside Production-Readiness Audit
 
-**Auditor:** Principal Systems Engineer
-**Date:** March 2026
-**System:** Flipside Reverse Marketplace
-**Stack:** Next.js 16 (App Router, Turbopack) + React 19 + TypeScript 5.7 + Tailwind CSS v4 + Base UI
-**Target Architecture:** High-scale, resilient, observable full-stack Next.js production platform.
+**Review date:** 2026-12-10
+**Scope:** Current repository checkout; Next.js web application, API routes, and local Supabase migrations.
+**Status:** **Not ready for real-money marketplace operations or native app-store submission.** A limited web beta is possible only after the release blockers below are closed and the required database migration is applied and verified.
 
----
+## Executive summary — top blockers
 
-## 1. Full Audit
+1. **High — Public request rows expose requester UUIDs.** The anonymous role can read all columns of open/completed `requests`, including `owner_id`, because the table has a public SELECT policy and table-wide SELECT grant (`supabase/migrations/20261210130000_flipside_marketplace.sql`; `lib/db/marketplace-store.ts`). Publish only a safe column set or a security-invoker view, and test the REST API as both anonymous and authenticated users.
+2. **High — The production database schema is unverified and the structured-marketplace migration is local only.** Current routes depend on added columns and `get_request_offer_counts`; deploy code and database schema together only after staging migration, RLS, and rollback tests. Do not treat a successful local build as evidence that production is migrated.
+3. **High — No real privacy/account lifecycle process exists.** The legal pages disclose gaps rather than serving as approved policies; there is no self-service account deletion, data-rights workflow, retention schedule, or verified support contact. Resolve these before collecting real user data or submitting a native app.
+4. **High — Rate limiting and idempotency are process-local.** They reset on restart and do not coordinate across Vercel/serverless instances; IP keys trust `x-forwarded-for`. Use a shared, atomic store and trusted platform IP metadata, then test bypass and concurrency cases.
+5. **High — Escrow, payments, dispute handling, and handoff verification are not implemented.** Offer acceptance changes marketplace records only; it does not fund or protect a transaction. Keep this explicit in product copy and do not claim money is held, released, or insured.
+6. **High — No native iOS/Android clients or store artifacts exist in this repository.** App Store and Play submission checks (native build, privacy manifests/data safety, permissions, target SDK, account deletion, store assets) cannot pass from this web-only project.
+7. **High — The deployed Vercel page does not match this checkout.** The public URL currently renders the older marketing landing page, not the new dashboard and capability disclosures. Do not treat local fixes or truthful copy as live until a reviewed deployment is verified.
 
-### 1.1 Frontend
-- **Architecture & Modularity:** The entire UI is packed into a monolithic 100-line single-component file (`components/flipside-dashboard.tsx`). State, event handlers, presentation, mock data, and dialog markup are tightly coupled.
-- **State Management:** All state is local React state (`useState`) without optimistic updates, mutation status, rollback strategies, cache validation, or persistent URL query synchronization.
-- **Performance & Rendering:** Standard HTML `<img>` tags are used with hardcoded `unoptimized: true` in `next.config.mjs`, bypassing Next.js edge image optimization, WebP/AVIF compression, responsive `srcset`, and layout shift prevention (`cls`).
-- **Accessibility (a11y):** Modals are rendered as ad-hoc absolute divs with rudimentary `onClick` and `onKeyDown` handlers. Missing proper focus trapping, `aria-describedby`, keyboard navigation (Tab cycling), and `aria-live` announcement for dynamic state updates. Inputs lack appropriate `aria-invalid` and `aria-describedby` associations with error messages.
-- **Error & Loading States:** Zero loading skeleton states, zero error boundary fallbacks, and zero network retry mechanisms. When search yields no results, a basic static message is shown; no empty state actions or network failure recoveries exist.
-- **Security:** Modals and inputs do not sanitize client inputs before state storage or submission.
+## Findings by area
 
-### 1.2 Backend
-- **Architecture:** Zero backend architecture existed. There were no Next.js API Route Handlers (`app/api/...`), Server Actions, or middleware.
-- **Business Logic & Validation:** Form submission directly pushed into an ephemeral local array without server-side validation, schema enforcement, business rules (e.g. valid currency/budget amounts, title length boundaries), or persistence.
-- **Security & Error Handling:** No server-side boundary existed to validate authentication tokens, sanitize payloads against XSS/injection, or handle exceptions gracefully.
+### 1. Security & vulnerabilities
 
-### 1.3 APIs
-- **REST / API Design:** No API endpoints existed prior to this audit. No versioned routes (`/api/v1/`), no resource modeling for requests, counter-offers, or sessions.
-- **Rate Limiting & Abuse Prevention:** Absence of rate limiting leaves endpoints vulnerable to DDoS, brute-force credential stuffing, and bot scraping.
-- **Consistency & Standards:** Absence of standardized API envelopes (JSend / RFC-7807), error schemas, and HTTP status codes.
+| Severity | Location | Why it matters | Concrete next step |
+|---|---|---|---|
+| **High** | `supabase/migrations/20261210130000_flipside_marketplace.sql` (public request SELECT policy and grant); `lib/db/marketplace-store.ts` (`select('*')`) | Anonymous reads can retrieve `owner_id` UUIDs for every public request. RLS filters rows, not columns; public listing data therefore includes a stable user identifier. | Revoke broad anonymous table SELECT. Expose only approved public columns via a safe view or column grants; keep owner lookups behind participant-authorized server logic. Verify direct PostgREST queries, not just the UI. |
+| **High** | `lib/rate-limit.ts`, `lib/idempotency.ts`; API route handlers | In-memory counters and idempotency records are per process, so multiple instances or restarts bypass them. Several routes derive caller IP from client-controlled `x-forwarded-for`, which can enable rate-limit evasion if the deployment does not overwrite it. | Use shared atomic Redis/Upstash or equivalent limits and durable idempotency records. Trust only verified Vercel/platform headers; fail closed or use authenticated-user keys when IP is unavailable. Test concurrent duplicate submissions. |
+| **High** | `supabase/migrations/20261210160000_structured_intents_and_negotiation.sql`; `lib/db/marketplace-store.ts`; offer/message routes | A browser can call Supabase directly with the public key. API-only validation can be bypassed; the hard budget ceiling must also be enforced in the database. This branch now adds database triggers for offer/counter-offer ceiling, status, participant, and metadata checks plus an API offer check, but the migration is **not deployed or remotely verified**. | Apply only through a reviewed staging migration; exercise direct authenticated PostgREST inserts above the ceiling, self-offers, closed requests, malformed metadata, and valid boundary values. |
+| **Medium** | `proxy.ts` | CSP includes `'unsafe-inline'` and `'unsafe-eval'`, reducing XSS protection. The app also needs a deployment check that the policy works with the actual Next.js/Vercel response and does not silently weaken on errors. | Remove unsafe directives using nonces/hashes where feasible; verify the deployed response headers and test representative routes. Keep HSTS only on HTTPS production domains. |
+| **Medium** | `supabase/migrations/20261210130000_flipside_marketplace.sql` | User profiles and marketplace content are controlled by RLS, but there is no demonstrated automated RLS regression suite; authorization correctness depends on complex table policies and security-definer RPCs. | Add SQL tests for anonymous, requester, fulfiller, unrelated authenticated user, and service-role access—including RPC execution grants and cross-request IDs. |
+| **Low** | `lib/logger.ts` | Structured logging redacts several secret-like keys but not all personal data (for example email/address fields) by default. Production stack traces are suppressed, which is good, but new log context can still introduce PII. | Define an explicit allow-list for log context; add tests for nested PII redaction and review provider retention/access settings. |
+| **Informational** | `next.config.mjs`, `.env.example` | `.env.example` contains placeholders and the deployed client key is a publishable Supabase key, not a secret. No native certificate-pinning implementation exists; pinning is not applicable to this browser client. | Keep service-role keys server-only, scan the complete repository and deployment settings for accidental secrets, and document key rotation. Do not add pinning claims to web documentation. |
 
-### 1.4 Database & Data Layer
-- **Schema & Migrations:** Hardcoded in-memory array with loose typing (`initials`, `color`, `budget` string instead of decimal amount + currency code).
-- **Data Integrity:** No atomic operations or concurrency safeguards for updating offer counts, creating requests, or submitting counter-bids.
-- **Scalability & Relations:** Needs a decoupled repository pattern allowing seamless plug-and-play switching between in-memory mock store, Redis cache, and PostgreSQL/Prisma/Drizzle ORM.
+### 2. Privacy & compliance
 
-### 1.5 Security
-- **Auth & Sessions:** Mock sign-in modal that only validates `!email.trim() || !password.trim()` on the client side, then simply closes the modal without authentication tokens, HTTP-only cookies, or session validation.
-- **Security Headers:** Missing Content-Security-Policy (CSP), Strict-Transport-Security (HSTS), X-Frame-Options (Clickjacking defense), X-Content-Type-Options (MIME-sniffing defense), and Permissions-Policy.
-- **Input Sanitization:** Raw text accepted directly without HTML sanitization or boundary verification.
+| Severity | Location | Why it matters | Concrete next step |
+|---|---|---|---|
+| **High** | `app/privacy/page.tsx`, `app/terms/page.tsx` | These pages are transparent disclosures, not finalized legal documents. A production marketplace needs a real operator identity/contact, purposes and recipients, retention, rights and deletion instructions, security/payment terms, dispute process, and jurisdiction-specific legal review. | Obtain operator-approved policies and legal review; publish a monitored contact and link both pages from account and transaction flows. |
+| **High** | Account/auth flows and missing API/page route | There is no self-service account deletion or verified data export/deletion workflow. Account creation without a working deletion path is a launch and store blocker; deleting an auth identity must also address dependent records and legal retention exceptions. | Implement authenticated deletion with re-authentication, clear consequences, cascade/anonymization policy, confirmation, and auditable completion; test the end-to-end flow. |
+| **Medium** | `@vercel/analytics` in `app/layout.tsx`; `lib/telemetry.ts` | Analytics/crash telemetry is enabled without an in-product consent or preference flow. Applicability depends on data collected, configuration, user geography, and the final privacy notice; the current disclosure requires operator verification. | Inventory exact events, identifiers, cookies, recipients, and retention. Add jurisdiction-appropriate consent/opt-out where required and honor the choice in code. |
+| **Medium** | Signup and product policy | No age gate or child-safety policy is visible. Audience age is unconfirmed; COPPA/child-directed obligations cannot be assumed away. | Decide and publish minimum age and audience policy; add age controls and moderation/escalation procedures if minors may use the service. |
+| **Medium** | Marketplace data and `profiles`/`requests` tables | Location is currently a user-entered label rather than a demonstrated geospatial feature. Public listing content and profile identifiers still need a clear visibility/retention policy. | Minimize public data, define deletion/anonymization rules, and disclose any future precise-location processing before collecting coordinates. |
 
-### 1.6 Performance & Scalability
-- **Next.js Config:** `images: { unoptimized: true }` explicitly disables Next.js edge image optimization.
-- **Bundle & Assets:** CSS imports full third-party animation libraries without unused class pruning or CDN caching strategies.
-- **Caching & Stale-While-Revalidate:** No HTTP caching headers (`Cache-Control: public, s-maxage=..., stale-while-revalidate=...`) configured for static/semi-static data.
+### 3. Reliability & error handling
 
-### 1.7 Reliability
-- **Resilience:** If any client error occurs during render or state mutation, the entire application crashes to a blank screen due to missing React Error Boundaries.
-- **Graceful Degradation:** No fallback UI for offline mode or network errors.
-- **Health Checks:** No `/api/v1/health` probe for container orchestrators (Kubernetes/ECS) or uptime monitoring services (Datadog/Pingdom).
+| Severity | Location | Why it matters | Concrete next step |
+|---|---|---|---|
+| **High** | `supabase/migrations/20261210160000_structured_intents_and_negotiation.sql`; request/feed store | Routes depend on the structured migration and RPC. The local migration has not been confirmed on production, so the deployed site may return 500s if code is ahead of schema. | Check migration history and schema on staging; apply migration before application rollout; add a deployment health check that verifies required RPC/columns without exposing internals. |
+| **Medium** | `components/error-boundary.tsx`; `app/` (no `error.tsx`, `global-error.tsx`, or `loading.tsx` found) | The dashboard has a client error boundary, but App Router server-rendering/route-level errors and loading states have no dedicated recovery UI. The fallback uses a full reload and console reporting only. | Add route-level error/loading states with a retry path; test both server and client failures, back navigation, and screen-reader announcements. |
+| **Medium** | `lib/hooks/use-marketplace.ts`, `lib/fetch-with-retry.ts` | The feed retries transient errors, but there is no offline queue or persisted draft recovery. Users can lose form context during network changes. | Preserve composer drafts locally with clear privacy boundaries; show offline/retry state and avoid replaying non-idempotent actions without a durable idempotency key. |
+| **Medium** | `components/deal-panel.tsx` | Conversation updates poll every six seconds; no websocket or push delivery is implemented. Background tabs and mobile sleep can delay updates and polling increases load. | Use a real-time channel or adaptive backoff; show last-updated/reconnect states and verify duplicate/out-of-order messages. |
+| **Medium** | Public routing | No public shareable request-detail page or verified deep/universal-link flow is present; request IDs are used through APIs. | Add a server-rendered share route with safe public fields, canonical metadata, expired/cancelled states, and a tested sign-in return path. |
+| **Medium** | `app/api/v1/support/route.ts` | Support submissions are rejected with `503`; no dispute/fraud/support intake reaches an operator. | Configure a monitored ticket/contact destination, abuse controls, retention, and a genuine success/failure response before launch. |
+| **High** | `https://flipside-shopping.vercel.app/` vs current `app/page.tsx` and `components/flipside-dashboard.tsx` | The fetched public production page still shows the earlier “Find what you need. Closer to home.” marketing layout, not the current dashboard/disclosures. The current branch is therefore not the deployed experience; deployed headers and interactions were not validated. | Deploy only after release gates, then verify production build identity, page content, auth/API behavior, disclosures, and response headers. |
+| **Low** | `app/api/v1/health/route.ts` | Health endpoint intentionally avoids leaking process details, but production readiness of Supabase dependencies and migrations is not exposed to operators. | Keep public liveness minimal; add authenticated/monitor-only readiness checks and alerting outside the public response. |
 
-### 1.8 Observability
-- **Logging:** Only browser `console.log` / runtime unhandled exceptions. No structured JSON logger with log levels (`debug`, `info`, `warn`, `error`).
-- **Tracing & Correlation:** No correlation IDs (`x-request-id`) injected into requests to trace issues from frontend client through edge middleware to API handlers.
-- **Metrics:** `@vercel/analytics` included but no API route execution metrics, latency logging, or error tracking telemetry.
+### 4. Performance & resource use
 
-### 1.9 Testing
-- **Coverage:** 0% test coverage. No unit tests, no API integration tests, no component tests, no E2E tests, and no CI test scripts configured in `package.json`.
+| Severity | Location | Why it matters | Concrete next step |
+|---|---|---|---|
+| **Medium** | `lib/hooks/use-marketplace.ts`; `app/api/v1/requests/route.ts` | API defaults to 12 items and supports paging, but the dashboard hook fetches only the first page. Older requests become undiscoverable as inventory grows. | Add cursor/page loading and preserve filters; test large feeds and query plans. |
+| **Medium** | `components/deal-panel.tsx` | Polling every six seconds per open conversation can multiply API/database load with many active tabs. | Pause or slow polling when hidden, add backoff, and measure request volume under concurrent sessions. |
+| **Low** | `components/flipside-dashboard.tsx`, `components/deal-panel.tsx` | Framer Motion is used across the interactive surface; no measured bundle or Core Web Vitals result was available in this review. | Measure production JS/LCP/INP on a representative low-end mobile profile; lazy-load non-critical panels if material. |
+| **Unverified** | Deployed site | No current Lighthouse/Web Vitals, real-device memory, startup, or network-waterfall measurements were collected. | Run Lighthouse and field monitoring against production and a throttled mobile profile; fix measured regressions rather than guessing. |
 
-### 1.10 DevOps / Production Concerns
-- **Config & Environment:** No environment variable validation via Zod (`process.env` accessed unsafely without fallback or type safety).
-- **Build & Artifacts:** Next.js build runs, but lacks pre-flight configuration validation and automated test checks in `package.json`.
+### 5. Store-specific requirements
 
-### 1.11 Code Quality
-- **Modularity:** Monolithic dashboard file with mixed responsibilities.
-- **Reusability:** UI components (Button) from Shadcn/Base-UI present but underutilized; ad-hoc Tailwind classes with arbitrary pixel values repeated everywhere.
+**Current state: not submittable as an iOS or Android app.** The repository contains a Next.js web app, not native iOS/Android projects or store packaging. Therefore native version/build numbers, target API, privacy manifests, permission declarations, store screenshots, content-rating answers, and review-device flows are absent or unverified.
 
----
+| Severity | Location | Why it matters | Concrete next step |
+|---|---|---|---|
+| **High** | Repository structure; `app/api/v1/version/route.ts` | No native app targets, signed builds, or store metadata exist. The version endpoint correctly identifies web availability; it is not an app-store update mechanism. | Decide whether to build native clients or submit an eligible web wrapper; then complete current Apple/Google checklists for the chosen implementation. |
+| **High** | `app/privacy/page.tsx`; missing deletion flow | Apple privacy disclosures and Google Play Data safety declarations must match actual SDK/data behavior, and account deletion must work where accounts can be created. Current documents disclose gaps and cannot substantiate completed declarations. | Finalize data inventory and legal policies, implement deletion, and prepare evidence-backed privacy/data-safety declarations before store submission. |
+| **Medium** | Auth providers | Sign-in currently uses email/password; there is no social login. Apple Sign in is not currently triggered by another social login, but if social authentication is added, re-evaluate Apple’s equivalent-login requirement. | Keep the provider matrix accurate and test account creation, reset, deletion, and reviewer access. |
+| **Medium** | Payments/product features | There is no payment/escrow rail, subscription, or in-app purchase implementation. Store payment rules are not presently exercised; do not describe an off-app payment or escrow capability as live. | If digital paid features or marketplace payments are added, classify them against current Apple/Google rules and implement the required purchase/consumer disclosures. |
+| **Medium** | PWA/store assets | No verified manifest, native icon set, screenshots, support URL, or localized listing assets were found. | Prepare web/PWA assets only if distributing as a PWA; prepare store-specific assets and accessible reviewer credentials for a native submission. |
 
-## 2. Score Summary (Current State vs Target)
+### 6. Final polish & missing production details
 
-| Dimension | Initial Score | Production Target | Justification |
-| :--- | :---: | :---: | :--- |
-| **Frontend** | 3/10 | 9/10 | Monolithic file, lack of error boundaries, raw `<img>` tags, no skeleton states. |
-| **Backend** | 1/10 | 9/10 | Completely absent; no route handlers or server actions. |
-| **APIs** | 1/10 | 9/10 | No API layer, no versioning, no rate limiting, no standard response contracts. |
-| **Database** | 2/10 | 9/10 | Hardcoded client array; lacks repository pattern, strong schemas, and relational types. |
-| **Security** | 2/10 | 9/10 | No CSP, no clickjacking headers, client-only fake auth, unsanitized inputs. |
-| **Performance** | 4/10 | 9/10 | Image optimization disabled; missing caching and layout shift protections. |
-| **Reliability** | 2/10 | 9/10 | Zero health checks, zero error boundaries, zero retry/fallback mechanisms. |
-| **Observability** | 2/10 | 9/10 | No structured logging, no request ID tracing, no latency monitoring. |
-| **Testing** | 0/10 | 8/10 | Zero test files and zero automated test verification in place. |
-| **DevOps** | 3/10 | 9/10 | Missing environment variable validation schema and production security policies. |
-| **Code Quality** | 4/10 | 9/10 | Tightly coupled state, magic string values, repetitive inline styling. |
-| **Overall** | **2.2 / 10** | **8.9 / 10** | **Prototype-level mockup needing comprehensive production hardening.** |
+| Severity | Location | Why it matters | Concrete next step |
+|---|---|---|---|
+| **High** | Product/UI and database state transitions | Accepting an offer marks it accepted and closes competing offers, but no escrow contract, payment ledger, OTP handoff, dispute state, KYC, or transaction evidence is created. | Keep UI text explicit that acceptance is not payment protection; implement ledger/PSP, idempotent funding/release, reconciliation, disputes, and secure handoff before representing these features as available. |
+| **Medium** | `components/flipside-dashboard.tsx`, `components/deal-panel.tsx`, `app/globals.css` | Dark responsive UI includes reduced-motion and focus styling, but no measured WCAG contrast audit, screen-reader traversal, zoom/reflow, or real-device touch-target audit was available. | Run axe plus manual keyboard/VoiceOver/TalkBack checks at 200% zoom and narrow widths; measure contrast from computed rendered colors. |
+| **Medium** | Locale and currency handling | Examples and creation currently use KES/English; there is no complete locale/currency strategy. | Decide launch region first; use locale-aware money/date formatting and validate currency consistently across database, UI, and offers before enabling more regions. |
+| **Medium** | Operations | No verified backup restore, retention schedule, production/staging separation evidence, alert policy, or incident runbook was available. | Verify Supabase PITR/backup settings and restore procedure; separate environments and keys; establish monitoring, on-call ownership, and an incident plan. |
+| **Low** | `app/api/v1/version/route.ts` | The endpoint intentionally avoids fictional native download details; web release/build traceability remains an operator concern. | Surface deployment commit/build metadata only to authorized operations tooling; document web release rollback. |
 
----
+### 7. Testing gaps
 
-## 3. Prioritized Findings
+The current `npm test` suite is a small API/schema utility script, not an end-to-end security or marketplace test suite. Important missing cases:
 
-### Blocker Issues
-1. **[SEC-01] Missing Server-Side Validation & API Layer**
-   - **Location:** `components/flipside-dashboard.tsx`
-   - **Problem:** Data mutations only occur in client React state; no server-side persistence or validation exists.
-   - **Production Impact:** Data is wiped on refresh; malicious payloads cannot be blocked; cannot support multi-user marketplace.
-   - **Fix:** Build REST API v1 (`/api/v1/requests`, `/api/v1/requests/[id]/offers`, `/api/v1/auth/session`) backed by a repository store with Zod validation.
+- RLS matrix tests for anonymous users, request owners, offer creators, conversation participants, unrelated signed-in users, and deleted users.
+- Direct REST attempts to read `owner_id`, insert an over-ceiling offer/counter-offer, self-offer, message a closed conversation, and submit oversized/unknown metadata.
+- Migration apply/rollback and migration-vs-code compatibility tests against a disposable Supabase project.
+- Concurrent offer acceptance, duplicate create/offer idempotency across multiple instances, and request status race tests.
+- Auth flows: signup confirmation, sign-in failure, password reset, expired session, logout, deleted account, and return-to-request deep link.
+- UI E2E for empty/error/loading states, mobile drawer navigation, keyboard-only dialogs, draft preservation, and high-zoom/screen-reader labels.
+- Deployment smoke tests for real headers/CSP, environment separation, support endpoint behavior, and required database RPC availability.
+- Performance/load tests for first-page feed queries, paging, and many active conversation clients.
 
-2. **[SEC-02] Missing Production Security Headers & Request Correlation**
-   - **Location:** `next.config.mjs`, missing `middleware.ts`
-   - **Problem:** Headers like CSP, X-Frame-Options, X-Content-Type-Options, HSTS are absent.
-   - **Production Impact:** Vulnerable to Clickjacking, XSS injection, and MIME-type sniffing.
-   - **Fix:** Implement Next.js Edge Middleware injecting CSP, security headers, and unique `x-request-id` correlation tags.
+## Prioritized action list
 
-### High Severity Issues
-3. **[REL-01] Missing Error Boundaries and Failure Recovery**
-   - **Location:** `app/layout.tsx`, `app/page.tsx`
-   - **Problem:** Unhandled exceptions in React 19 render tree will trigger full white-screen crash.
-   - **Production Impact:** High user abandonment and fatal crash on minor client errors.
-   - **Fix:** Implement robust client `ErrorBoundary` with reload/retry capability and user-friendly fallback UI.
+1. **Before real users:** close public `owner_id` exposure; add shared rate limiting/idempotency; finalize privacy/support/account deletion; deploy and test the structured migration in staging.
+2. **Before transactions:** implement payment ledger/PSP integration, escrow state machine, disputes/refunds, fraud controls, audit trails, and verified handoff—or explicitly keep the product non-transactional.
+3. **Before native stores:** choose native vs web distribution; create build pipeline and assets; complete data disclosures, deletion flow, permissions, privacy manifests/data safety, and reviewer tests.
+4. **Before broad web launch:** add error boundaries, pagination, safe shareable request pages, real-time/reconnect behavior, CSP hardening, monitoring, and restore/runbook validation.
+5. **Before claiming readiness:** add RLS/API/E2E tests and run device/accessibility/performance checks against the deployed environment.
 
-4. **[PERF-01] Disabled Next.js Image Optimization**
-   - **Location:** `next.config.mjs`
-   - **Problem:** `images: { unoptimized: true }` serves multi-megabyte uncompressed images directly to client browsers.
-   - **Production Impact:** Extreme bandwidth waste, slow LCP (Largest Contentful Paint), poor mobile Core Web Vitals.
-   - **Fix:** Enable image optimization with responsive formats (`image/avif`, `image/webp`).
+## Recommended commands and tools
 
-5. **[SEC-03] Unprotected Endpoints & Missing Rate Limiting**
-   - **Location:** API layer
-   - **Problem:** Lack of token-bucket rate limiting allows automated scraping, request spam, and resource exhaustion.
-   - **Production Impact:** API vulnerability to DoS and spam request flooding.
-   - **Fix:** Add a high-performance in-memory sliding window rate limiter with standard HTTP `429 Too Many Requests` headers.
+```powershell
+npm test
+.\node_modules\.bin\tsc.cmd --noEmit
+npm run build
+pnpm audit
+pnpm audit --prod
+```
 
-### Medium Severity Issues
-6. **[A11Y-01] Inaccessible Dialog Modals & Forms**
-   - **Location:** `components/flipside-dashboard.tsx`
-   - **Problem:** Missing focus traps, Esc key handling lacks focus restoration, forms missing `aria-invalid` and `aria-describedby`.
-   - **Production Impact:** Inoperable for screen reader users and fails WCAG 2.1 AA compliance.
-   - **Fix:** Refactor modals to conform to WAI-ARIA Dialog patterns with focus trapping and accessible input states.
+Also run Supabase migration/RLS checks against a disposable staging project; Playwright E2E and axe accessibility checks; Lighthouse on desktop and throttled mobile; and a trusted-proxy/rate-limit concurrency test. Do not run migrations against production until reviewed and explicitly authorized.
 
-7. **[OBS-01] Lack of Structured Logging & Health Probes**
-   - **Location:** Server / Runtime
-   - **Problem:** No standard JSON logging with level filtering or Kubernetes readiness/liveness probes.
-   - **Production Impact:** Zero visibility during outages; orchestrators cannot detect degraded pods.
-   - **Fix:** Implement structured logger and `/api/v1/health` endpoint returning system uptime, memory, and status.
+## Evidence and limits
 
-8. **[TEST-01] Zero Automated Test Verification**
-   - **Location:** Root
-   - **Problem:** No integration test suite to verify route behavior, rate limiting, or data integrity.
-   - **Production Impact:** High regression risk on every deployment.
-   - **Fix:** Implement test suite verifying API contracts, validation, rate limiting, and error handling.
+- Current checkout contains server-authenticated Supabase routes, Zod request/message validation, RLS migrations, structured logging, rate-limit/idempotency helpers, and a production build path.
+- The production URL was fetched and its current rendered text is the older marketing landing page; no deployed interactive state or headers were verified.
+- The structured migration is present locally but was not applied to production in this review.
+- No PostgreSQL migration/RLS integration run was performed; trigger behavior still needs execution against a disposable Supabase/PostgreSQL project.
+- `pnpm audit` and `pnpm audit --prod` report zero known advisories for the current lockfile after moving the CSS/tooling package out of runtime dependencies and pinning patched transitive versions.
+- The production Next.js build and TypeScript check passed; the API/schema suite passed 23/23 cases.
+- No local runtime credentials were used; production Supabase schema/policies, Vercel configuration, live response headers, telemetry settings, and store accounts were not independently verified.
+- Browser visual inspection was unavailable because the Browser extension is not installed/enabled; local HTTP smoke checks returned 200 for `/` and `/privacy`.
+- No native iOS or Android project was found. Store-specific conclusions above distinguish missing native deliverables from web-app findings.
+- Local UI/API checks are not a substitute for staging/production security, legal, performance, or device testing.

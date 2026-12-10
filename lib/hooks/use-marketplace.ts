@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
-import { MarketRequest } from '@/lib/db/types'
+import { CreateRequestInput, IntentType, MarketRequest } from '@/lib/db/types'
 import { fetchWithRetry } from '@/lib/fetch-with-retry'
 import { telemetry } from '@/lib/telemetry'
 
@@ -12,7 +12,7 @@ interface MarketplaceState {
   error: string | null
 }
 
-export function useMarketplace(activeCategory: string, query: string, status: 'open' | 'all' = 'open') {
+export function useMarketplace(activeIntentType: IntentType | 'all', query: string, status: 'open' | 'all' = 'open') {
   const [state, setState] = useState<MarketplaceState>({
     items: [],
     total: 0,
@@ -25,9 +25,7 @@ export function useMarketplace(activeCategory: string, query: string, status: 'o
     try {
       const params = new URLSearchParams()
       params.set('status', status)
-      if (activeCategory && activeCategory !== 'All requests') {
-        params.set('category', activeCategory)
-      }
+      if (activeIntentType !== 'all') params.set('intentType', activeIntentType)
       if (query.trim()) {
         params.set('query', query.trim())
       }
@@ -41,7 +39,7 @@ export function useMarketplace(activeCategory: string, query: string, status: 'o
       }
       const data = await res.json()
       if (data.success) {
-        telemetry.track('marketplace_feed_loaded', { count: data.data.length, category: activeCategory })
+        telemetry.track('marketplace_feed_loaded', { count: data.data.length, intentType: activeIntentType })
         setState({
           items: data.data,
           total: data.meta?.total ?? data.data.length,
@@ -53,14 +51,14 @@ export function useMarketplace(activeCategory: string, query: string, status: 'o
       }
     } catch (err: unknown) {
       const error = err as Error
-      telemetry.reportCrash(error, { action: 'fetchRequests', activeCategory, query })
+      telemetry.reportCrash(error, { action: 'fetchRequests', activeIntentType, query })
       setState((prev) => ({
         ...prev,
         loading: false,
         error: error.message || 'An unexpected error occurred while loading requests.',
       }))
     }
-  }, [activeCategory, query, status])
+  }, [activeIntentType, query, status])
 
   useEffect(() => {
     // Debounce search query to prevent excessive API load
@@ -71,13 +69,7 @@ export function useMarketplace(activeCategory: string, query: string, status: 'o
     return () => clearTimeout(timer)
   }, [fetchRequests])
 
-  const createRequest = async (payload: {
-    title: string
-    category?: string
-    budget: string
-    location?: string
-    description?: string
-  }) => {
+  const createRequest = async (payload: CreateRequestInput) => {
     const idempotencyKey = crypto.randomUUID()
     try {
       const res = await fetchWithRetry('/api/v1/requests', {
@@ -96,7 +88,7 @@ export function useMarketplace(activeCategory: string, query: string, status: 'o
         throw new Error(json.error?.message ?? 'Failed to create request')
       }
 
-      telemetry.track('marketplace_request_created', { id: json.data.id, category: payload.category })
+      telemetry.track('marketplace_request_created', { id: json.data.id, intentType: payload.intentType })
 
       // Prepend newly created item optimistically
       setState((prev) => ({
