@@ -1,44 +1,45 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
-import Image from 'next/image'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import {
-  Bell,
   ChevronDown,
   Clock3,
   Filter,
-  Gavel,
-  Heart,
   Loader2,
   MapPin,
   Moon,
-  Plus,
+  PackageSearch,
   RefreshCw,
   Search,
-  ShieldCheck,
   Sparkles,
   Sun,
   TrendingUp,
 } from 'lucide-react'
 import { useMarketplace } from '@/lib/hooks/use-marketplace'
 import { useToast } from '@/components/ui/toast'
-import { CategoryEnum } from '@/lib/db/types'
+import { CategoryEnum, type MarketRequest } from '@/lib/db/types'
+import { HeroMotion } from '@/components/hero-motion'
+import { FlipsideMark } from '@/components/flipside-mark'
+import { motion } from '@/lib/motion'
 
 const categories = ['All requests', ...CategoryEnum.options]
+type MotionStyle = CSSProperties & Record<`--motion-${string}`, string | number>
 
 export default function FlipsideDashboard() {
   const { showToast } = useToast()
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark')
+  const [theme, setTheme] = useState<'dark' | 'light'>('light')
   const [activeCategory, setActiveCategory] = useState('All requests')
   const [query, setQuery] = useState('')
-  const [liked, setLiked] = useState<number[]>([])
   const [showFilters, setShowFilters] = useState(false)
 
   // Sign-in modal state
   const [showSignIn, setShowSignIn] = useState(false)
   const [signInEmail, setSignInEmail] = useState('')
   const [signInPassword, setSignInPassword] = useState('')
+  const [signUpName, setSignUpName] = useState('')
   const [signInError, setSignInError] = useState('')
+  const [authNotice, setAuthNotice] = useState('')
+  const [authMode, setAuthMode] = useState<'sign-in' | 'sign-up'>('sign-in')
   const [isSigningIn, setIsSigningIn] = useState(false)
   const [userSession, setUserSession] = useState<{ name: string; email: string } | null>(null)
 
@@ -51,12 +52,51 @@ export default function FlipsideDashboard() {
   const [requestDesc, setRequestDesc] = useState('')
   const [formError, setFormError] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
+  const [selectedRequest, setSelectedRequest] = useState<MarketRequest | null>(null)
+  const [offerAmount, setOfferAmount] = useState('')
+  const [offerNotes, setOfferNotes] = useState('')
+  const [offerError, setOfferError] = useState('')
+  const [isSubmittingOffer, setIsSubmittingOffer] = useState(false)
 
   const signInEmailRef = useRef<HTMLInputElement>(null)
   const requestTitleRef = useRef<HTMLInputElement>(null)
 
-  // Connected backend marketplace hook
+  // Both feeds are backed by persisted public requests; the hero includes completed items.
   const { items, loading, error, refresh, createRequest } = useMarketplace(activeCategory, query)
+  const { items: heroRequests, refresh: refreshHeroRequests } = useMarketplace('All requests', '', 'all')
+  const motionStyle: MotionStyle = {
+    '--motion-fast': `${motion.duration.fast}ms`,
+    '--motion-base': `${motion.duration.base}ms`,
+    '--motion-deliberate': `${motion.duration.deliberate}ms`,
+    '--motion-entrance': `${motion.duration.entrance}ms`,
+    '--motion-ease-press': motion.ease.press,
+    '--motion-ease-calm': motion.ease.calm,
+    '--motion-ease-settle': motion.ease.settle,
+    '--motion-intensity': motion.intensity,
+    '--motion-ambient-distance': `${-motion.ambientDistance}px`,
+    '--motion-hover-lift': motion.hoverLift,
+    '--motion-press-scale': motion.pressScale,
+  }
+
+  useEffect(() => {
+    let active = true
+    fetch('/api/v1/auth/session', { cache: 'no-store' })
+      .then(async (response) => {
+        const result = await response.json()
+        if (!response.ok || !result.success) throw new Error(result.error?.message ?? 'Session unavailable')
+        return result.data
+      })
+      .then((user) => {
+        if (active) setUserSession(user)
+      })
+      .catch(() => {
+        if (active) setUserSession(null)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [])
 
   useEffect(() => {
     if (showSignIn) {
@@ -71,6 +111,10 @@ export default function FlipsideDashboard() {
   }, [showComposer])
 
   const openComposer = () => {
+    if (!userSession) {
+      openSignIn('Sign in to publish a request.')
+      return
+    }
     setFormError('')
     setShowComposer(true)
   }
@@ -80,8 +124,9 @@ export default function FlipsideDashboard() {
     setShowComposer(false)
   }
 
-  const openSignIn = () => {
+  const openSignIn = (notice = '') => {
     setSignInError('')
+    setAuthNotice(notice)
     setShowSignIn(true)
   }
 
@@ -100,21 +145,32 @@ export default function FlipsideDashboard() {
     setIsSigningIn(true)
     setSignInError('')
     try {
-      const res = await fetch('/api/v1/auth/session', {
+      const isSignUp = authMode === 'sign-up'
+      const res = await fetch(isSignUp ? '/api/v1/auth/signup' : '/api/v1/auth/session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: signInEmail, password: signInPassword }),
+        body: JSON.stringify({
+          email: signInEmail,
+          password: signInPassword,
+          ...(isSignUp ? { displayName: signUpName } : {}),
+        }),
       })
       const data = await res.json()
       if (!res.ok || !data.success) {
         throw new Error(data.error?.message || 'Authentication failed')
       }
 
-      setUserSession(data.data.user)
-      showToast('Signed In', `Welcome back, ${data.data.user.name}!`, 'success')
-      closeSignIn()
-      setSignInEmail('')
-      setSignInPassword('')
+      if (isSignUp && data.data.emailConfirmationRequired) {
+        setAuthNotice('Check your email to confirm your account, then sign in.')
+        setSignInPassword('')
+      } else {
+        setUserSession(data.data.user)
+        showToast(isSignUp ? 'Account Created' : 'Signed In', isSignUp ? 'Your account is ready.' : `Welcome back, ${data.data.user.name}!`, 'success')
+        closeSignIn()
+        setSignInEmail('')
+        setSignInPassword('')
+        setSignUpName('')
+      }
     } catch (err: unknown) {
       const error = err as Error
       setSignInError(error.message || 'Failed to sign in. Please verify your credentials.')
@@ -138,7 +194,9 @@ export default function FlipsideDashboard() {
         category: requestCategory,
         budget: requestBudget.trim(),
         location: requestLocation.trim(),
+        description: requestDesc.trim() || undefined,
       })
+      refreshHeroRequests()
       showToast('Request Published', 'Your request is now live in the marketplace!', 'success')
       closeComposer()
       setRequestTitle('')
@@ -152,42 +210,82 @@ export default function FlipsideDashboard() {
     }
   }
 
-  const toggleLike = (id: number, title: string) => {
-    setLiked((current) => {
-      const exists = current.includes(id)
-      const next = exists ? current.filter((item) => item !== id) : [...current, id]
-      showToast(
-        exists ? 'Removed from saved' : 'Saved request',
-        exists ? `Removed "${title}"` : `Saved "${title}" to your watchlist`,
-        'info',
-      )
-      return next
-    })
+  const signOut = async () => {
+    try {
+      const response = await fetch('/api/v1/auth/session', { method: 'DELETE' })
+      const result = await response.json()
+      if (!response.ok || !result.success) throw new Error(result.error?.message ?? 'Sign-out failed')
+      setUserSession(null)
+      showToast('Signed Out', 'Your session has ended.', 'success')
+    } catch (err) {
+      showToast('Sign-out failed', err instanceof Error ? err.message : 'Please try again.', 'error')
+    }
+  }
+
+  const submitOffer = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!selectedRequest) return
+    if (!userSession) {
+      setSelectedRequest(null)
+      openSignIn('Sign in to make an offer on this request.')
+      return
+    }
+
+    const amount = Number(offerAmount.replace(/,/g, ''))
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setOfferError('Enter a valid offer amount in KES.')
+      return
+    }
+
+    setIsSubmittingOffer(true)
+    setOfferError('')
+    try {
+      const response = await fetch(`/api/v1/requests/${selectedRequest.id}/offers`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-idempotency-key': crypto.randomUUID(),
+        },
+        body: JSON.stringify({ amount, notes: offerNotes.trim() || undefined }),
+      })
+      const result = await response.json()
+      if (!response.ok || !result.success) {
+        throw new Error(result.error?.message ?? 'Could not submit your offer.')
+      }
+
+      showToast('Offer submitted', 'The requester can now review your offer.', 'success')
+      setSelectedRequest(null)
+      setOfferAmount('')
+      setOfferNotes('')
+      refresh()
+    } catch (error) {
+      setOfferError(error instanceof Error ? error.message : 'Could not submit your offer. Please try again.')
+    } finally {
+      setIsSubmittingOffer(false)
+    }
   }
 
   return (
-    <main data-theme={theme} className="motion-page min-h-screen bg-[#0d0d0d] text-[#f5f5f5]">
+    <main data-theme={theme} style={motionStyle} className="motion-page min-h-screen bg-[#fbf8f3] text-[#211f1b]">
       {/* Top Header */}
-      <header className="sticky top-0 z-40 border-b border-white/10 bg-[#0d0d0d]/95 backdrop-blur-xl">
+      <header className="sticky top-0 z-40 border-b border-[#e7e3dc] bg-[#fbf8f3]/95 backdrop-blur-xl">
         <div className="mx-auto flex h-[72px] max-w-[1240px] items-center justify-between px-5 lg:px-8">
           <a
             href="#top"
-            className="flex items-center gap-2.5 text-[21px] font-semibold tracking-[-0.05em] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#ee642b] rounded-lg"
+            className="flex items-center gap-2.5 rounded-lg text-[21px] font-semibold tracking-[-0.05em] text-[#211f1b] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#ee642b]"
           >
-            <span className="grid size-8 place-items-center rounded-[10px] bg-[#ee642b] text-white">
-              <Gavel size={17} strokeWidth={2.5} />
-            </span>
-            flipside<span className="text-[#ee642b]">.</span>
+            <FlipsideMark className="size-8" />
+            <span>Flipside</span>
           </a>
 
-          <nav className="hidden items-center gap-8 text-[13px] font-medium text-white/45 md:flex" aria-label="Main Navigation">
-            <a className="text-white hover:text-white transition" href="#requests">
+          <nav className="hidden items-center gap-8 text-[13px] font-medium text-[#746f67] md:flex" aria-label="Main Navigation">
+            <a className="text-[#211f1b] transition hover:text-[#ee642b]" href="#requests">
               Browse requests
             </a>
-            <a className="hover:text-white transition" href="#how-it-works">
+            <a className="transition hover:text-[#ee642b]" href="#how-it-works">
               How it works
             </a>
-            <a className="hover:text-white transition" href="#safety">
+            <a className="transition hover:text-[#ee642b]" href="#safety">
               Trust & safety
             </a>
           </nav>
@@ -197,29 +295,26 @@ export default function FlipsideDashboard() {
               type="button"
               aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
               onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-              className="grid size-10 shrink-0 place-items-center rounded-full border border-white/10 text-white/60 hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-[#ee642b] outline-none"
+              className="grid size-10 shrink-0 place-items-center rounded-full border border-[#e7e3dc] text-[#746f67] hover:bg-[#f1ece4] focus-visible:ring-2 focus-visible:ring-[#ee642b] outline-none"
             >
               {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
             </button>
 
-            <button
-              type="button"
-              aria-label="Notifications"
-              className="grid size-10 shrink-0 place-items-center rounded-full border border-white/10 text-white/60 hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-[#ee642b] outline-none"
-            >
-              <Bell size={16} />
-            </button>
-
             {userSession ? (
-              <span className="inline-flex items-center gap-2 rounded-full border border-white/20 bg-white/5 px-3.5 py-2 text-[12px] font-semibold text-white">
+              <button
+                type="button"
+                onClick={signOut}
+                aria-label={`Sign out ${userSession.email}`}
+                className="inline-flex min-h-10 items-center gap-2 rounded-full border border-[#e7e3dc] bg-white/60 px-3.5 py-2 text-[12px] font-semibold text-[#211f1b] hover:bg-white"
+              >
                 <span className="size-2 rounded-full bg-emerald-400" />
-                {userSession.name}
-              </span>
+                Sign out
+              </button>
             ) : (
               <button
                 type="button"
-                onClick={openSignIn}
-                className="min-h-10 shrink-0 rounded-full border border-white/20 px-3 py-2 text-[12px] font-semibold text-white hover:bg-white/10 sm:px-3.5 sm:text-[13px] focus-visible:ring-2 focus-visible:ring-[#ee642b] outline-none"
+                onClick={() => openSignIn()}
+                className="min-h-10 shrink-0 rounded-full border border-[#e7e3dc] px-3 py-2 text-[12px] font-semibold text-[#211f1b] hover:bg-white sm:px-3.5 sm:text-[13px] focus-visible:ring-2 focus-visible:ring-[#ee642b] outline-none"
               >
                 Sign in
               </button>
@@ -238,47 +333,27 @@ export default function FlipsideDashboard() {
       </header>
 
       {/* Hero Section */}
-      <section id="top" className="mx-auto max-w-[1240px] px-5 pb-12 pt-14 lg:px-8 lg:pb-16 lg:pt-20">
+      <section id="top" className="hero-section mx-auto max-w-[1240px] px-5 pb-12 pt-14 lg:px-8 lg:pb-16 lg:pt-20">
         <div className="grid items-end gap-10 lg:grid-cols-[1fr_410px]">
           <div>
             <div className="mb-5 inline-flex items-center gap-2 rounded-full border border-[#ead8cc] bg-[#fffaf6] px-3 py-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#ee642b]">
               <Sparkles size={13} /> Reverse marketplace platform
             </div>
             <h1 className="max-w-[760px] text-[clamp(3.5rem,8vw,7.2rem)] font-medium leading-[0.91] tracking-[-0.075em]">
-              Name your price.<br />
-              <span className="text-[#ee642b]">Make it happen.</span>
+              Find what you need.<br />
+              <span className="text-[#ee642b]">Closer to home.</span>
             </h1>
-            <p className="mt-7 max-w-[510px] text-[17px] leading-7 text-white/55">
-              Flipside is the reverse marketplace where buyers post what they need and verified sellers compete to give them the best deal.
+            <p className="mt-7 max-w-[510px] text-[17px] leading-7 text-[#746f67]">
+              Post what you’re looking for. See real requests and offers from people in your community.
             </p>
           </div>
 
-          <div className="rounded-[22px] border border-white/10 bg-[#171717] p-5 shadow-[0_18px_60px_rgba(0,0,0,0.28)]">
-            <div className="mb-4 flex items-center justify-between">
-              <div>
-                <p className="text-[13px] font-semibold text-white">Have something in mind?</p>
-                <p className="mt-1 text-[12px] text-white/50">Post a request in under a minute.</p>
-              </div>
-              <span className="grid size-9 place-items-center rounded-full bg-[#fff1e9] text-[#ee642b]">
-                <Plus size={18} />
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={openComposer}
-              className="flex w-full items-center justify-center gap-2 rounded-[13px] bg-[#ee642b] py-3.5 text-[13px] font-semibold text-white hover:bg-[#d9531e] focus-visible:ring-2 focus-visible:ring-white outline-none transition"
-            >
-              <Plus size={16} /> Post a request
-            </button>
-            <div className="mt-4 flex items-center justify-center gap-2 text-[11px] text-[#9b958b]">
-              <ShieldCheck size={14} className="text-[#4e8a69]" /> Payments held safely until delivery
-            </div>
-          </div>
+          <HeroMotion onPost={openComposer} requests={heroRequests} />
         </div>
       </section>
 
       {/* Requests Marketplace Section */}
-      <section id="requests" className="border-t border-white/10 bg-[#111111]">
+      <section id="requests" className="border-t border-[#e7e3dc] bg-[#f4f0e9]">
         <div className="mx-auto max-w-[1240px] px-5 py-10 lg:px-8 lg:py-14">
           <div className="mb-8 flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
             <div>
@@ -291,7 +366,7 @@ export default function FlipsideDashboard() {
                 onClick={() => refresh()}
                 disabled={loading}
                 aria-label="Refresh requests feed"
-                className="inline-flex items-center gap-1.5 rounded-full border border-white/10 px-3 py-1.5 text-xs text-white/70 hover:bg-white/10 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#ded7cd] px-3 py-1.5 text-xs text-[#746f67] hover:bg-white disabled:opacity-50"
               >
                 <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
                 Refresh
@@ -325,7 +400,7 @@ export default function FlipsideDashboard() {
               className={`flex h-12 items-center justify-center gap-2 rounded-[13px] border px-5 text-sm font-semibold transition ${
                 showFilters
                   ? 'border-[#ee642b] bg-[#fff5ef] text-[#ee642b]'
-                  : 'border-[#e4dfd7] text-[#746f67] hover:border-white/20'
+                  : 'border-[#e4dfd7] text-[#746f67] hover:border-[#ee642b]/50'
               }`}
             >
               <Filter size={16} /> Filters <ChevronDown size={15} />
@@ -334,7 +409,7 @@ export default function FlipsideDashboard() {
 
           {showFilters && (
             <div className="mb-6 rounded-[13px] border border-[#ead8cc] bg-[#fffaf6] p-4 text-sm text-[#746f67]">
-              Showing active requests from verified buyers across East Africa. Filter by category below.
+              Filter the public requests by category or search by item name.
             </div>
           )}
 
@@ -376,19 +451,19 @@ export default function FlipsideDashboard() {
           {loading && items.length === 0 && (
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {[1, 2, 3, 4, 5, 6].map((i) => (
-                <div key={i} className="animate-pulse rounded-[18px] border border-white/5 bg-[#171717] p-5">
-                  <div className="mb-5 h-36 w-full rounded-[14px] bg-white/5" />
+                <div key={i} className="animate-pulse rounded-[18px] border border-[#e7e3dc] bg-white p-5">
+                  <div className="mb-5 h-10 w-10 rounded-full bg-[#f1ece4]" />
                   <div className="mb-4 flex items-center gap-3">
-                    <div className="size-9 rounded-full bg-white/10" />
+                    <div className="size-9 rounded-full bg-[#f1ece4]" />
                     <div className="flex-1 space-y-2">
-                      <div className="h-3 w-1/3 rounded bg-white/10" />
-                      <div className="h-2 w-1/2 rounded bg-white/5" />
+                      <div className="h-3 w-1/3 rounded bg-[#f1ece4]" />
+                      <div className="h-2 w-1/2 rounded bg-[#f7f4ef]" />
                     </div>
                   </div>
-                  <div className="h-5 w-3/4 rounded bg-white/10" />
-                  <div className="mt-6 flex justify-between border-t border-white/5 pt-4">
-                    <div className="h-4 w-1/4 rounded bg-white/10" />
-                    <div className="h-4 w-1/4 rounded bg-white/10" />
+                  <div className="h-5 w-3/4 rounded bg-[#f1ece4]" />
+                  <div className="mt-6 flex justify-between border-t border-[#eeeae4] pt-4">
+                    <div className="h-4 w-1/4 rounded bg-[#f1ece4]" />
+                    <div className="h-4 w-1/4 rounded bg-[#f1ece4]" />
                   </div>
                 </div>
               ))}
@@ -401,26 +476,12 @@ export default function FlipsideDashboard() {
               {items.map((request) => (
                 <article
                   key={request.id}
-                  className="group rounded-[18px] border border-[#e7e3dc] bg-[#fdfcfb] p-5 transition hover:-translate-y-1 hover:border-[#ee642b]/50 hover:shadow-[0_16px_35px_rgba(38,30,20,0.08)]"
+                  className="request-card group rounded-[18px] border border-[#e7e3dc] bg-[#fdfcfb] p-5 transition hover:-translate-y-1 hover:border-[#ee642b]/50 hover:shadow-[0_16px_35px_rgba(38,30,20,0.08)]"
                 >
-                  <div className="relative mb-5 h-36 w-full overflow-hidden rounded-[14px] bg-[#ebe7e0]">
-                    <Image
-                      src="/flipside-marketplace.png"
-                      alt={`${request.title} product preview`}
-                      fill
-                      sizes="(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 33vw"
-                      className="object-cover transition duration-500 group-hover:scale-105"
-                      style={{ objectPosition: `${((request.id - 1) % 3) * 50}% ${request.id > 3 ? 100 : 0}%` }}
-                    />
-                  </div>
-
-                  <div className="mb-6 flex items-start justify-between">
+                  <div className="mb-5 flex items-start justify-between gap-3">
                     <div className="flex items-center gap-2.5">
-                      <span
-                        style={{ backgroundColor: request.color }}
-                        className="grid size-9 place-items-center rounded-full text-[11px] font-bold text-[#5e574e]"
-                      >
-                        {request.initials}
+                      <span className="grid size-10 place-items-center rounded-full bg-[#fff1e9] text-[#e85d04]">
+                        <PackageSearch size={18} aria-hidden="true" />
                       </span>
                       <div>
                         <p className="text-[11px] font-semibold text-[#746f67]">{request.category}</p>
@@ -429,29 +490,26 @@ export default function FlipsideDashboard() {
                         </p>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      aria-label={`Save ${request.title}`}
-                      onClick={() => toggleLike(request.id, request.title)}
-                      className="text-[#bcb6ae] transition hover:text-[#ee642b] p-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#ee642b] rounded-full"
-                    >
-                      <Heart size={18} fill={liked.includes(request.id) ? '#ee642b' : 'none'} color={liked.includes(request.id) ? '#ee642b' : 'currentColor'} />
-                    </button>
+                    <span className={`request-status request-status-${request.status}`}>
+                      {request.status === 'completed' ? 'Completed' : request.status}
+                    </span>
                   </div>
 
                   <h3 className="min-h-[54px] text-[18px] font-medium leading-6 tracking-[-0.035em] text-[#211f1b] dark:text-[#f5f5f5]">
                     {request.title}
                   </h3>
+                  {request.description && (
+                    <p className="mt-2 line-clamp-2 text-sm leading-5 text-[#746f67] dark:text-white/60">
+                      {request.description}
+                    </p>
+                  )}
 
                   <div className="mt-5 flex items-end justify-between border-t border-[#eeeae4] pt-4">
                     <div>
-                      <p className="text-[10px] uppercase tracking-[0.12em] text-[#aaa39a]">Budget</p>
+                      <p className="text-[10px] uppercase tracking-[0.12em] text-[#aaa39a]">Target budget</p>
                       <p className="mt-1 text-[17px] font-semibold tracking-[-0.03em] text-[#211f1b] dark:text-[#f5f5f5]">{request.budget}</p>
                     </div>
                     <div className="text-right">
-                      <p className="flex items-center justify-end gap-1 text-[11px] font-semibold text-[#ee642b]">
-                        <TrendingUp size={13} /> {request.offers} offers
-                      </p>
                       <p className="mt-1 flex items-center gap-1 text-[10px] text-[#aaa39a]">
                         <Clock3 size={11} /> {request.time}
                       </p>
@@ -460,10 +518,13 @@ export default function FlipsideDashboard() {
 
                   <button
                     type="button"
-                    onClick={() => showToast('Offer Submission', `Viewing offers for "${request.title}"`, 'info')}
+                    onClick={() => {
+                      setOfferError('')
+                      setSelectedRequest(request)
+                    }}
                     className="mt-5 flex w-full items-center justify-center gap-2 rounded-[11px] border border-[#e5dfd7] py-2.5 text-[12px] font-semibold text-[#746f67] transition group-hover:border-[#ee642b] group-hover:text-[#ee642b] focus-visible:ring-2 focus-visible:ring-[#ee642b] outline-none"
                   >
-                    View request <TrendingUp size={14} />
+                    Make an offer <TrendingUp size={14} />
                   </button>
                 </article>
               ))}
@@ -473,8 +534,8 @@ export default function FlipsideDashboard() {
           {/* Empty State */}
           {!loading && items.length === 0 && (
             <div className="rounded-[18px] border border-dashed border-[#dcd6cc] py-16 text-center text-sm text-[#8a847b]">
-              <p className="font-semibold text-white/80">No requests match your search.</p>
-              <p className="mt-1 text-xs text-white/50">Try searching for other items or be the first to create one!</p>
+              <p className="font-semibold text-[#211f1b]">No requests match your search.</p>
+              <p className="mt-1 text-xs text-[#746f67]">Try searching for other items or be the first to create one.</p>
               <button
                 type="button"
                 onClick={openComposer}
@@ -498,7 +559,7 @@ export default function FlipsideDashboard() {
             <div className="border-t-2 border-[#ee642b] pt-4">
               <span className="text-xs font-semibold text-[#ee642b]">01</span>
               <h3 className="mt-5 text-lg font-semibold">Say what you need</h3>
-              <p className="mt-2 text-sm leading-6 text-[#746f67]">Set your budget, add the details, and let verified sellers come to you.</p>
+              <p className="mt-2 text-sm leading-6 text-[#746f67]">Set your budget, add the details, and publish your request.</p>
             </div>
             <div className="border-t-2 border-[#d8d2c8] pt-4">
               <span className="text-xs font-semibold text-[#aaa39a]">02</span>
@@ -508,27 +569,28 @@ export default function FlipsideDashboard() {
             <div id="safety" className="border-t-2 border-[#d8d2c8] pt-4">
               <span className="text-xs font-semibold text-[#aaa39a]">03</span>
               <h3 className="mt-5 text-lg font-semibold">Deal with confidence</h3>
-              <p className="mt-2 text-sm leading-6 text-[#746f67]">Your payment is held safely until the item arrives as promised.</p>
+              <p className="mt-2 text-sm leading-6 text-[#746f67]">Review the details and agree on the next step with the seller.</p>
             </div>
           </div>
         </div>
       </section>
 
       {/* Footer */}
-      <footer className="border-t border-white/10 bg-[#0d0d0d] text-white">
+      <footer className="border-t border-[#e7e3dc] bg-[#f4f0e9] text-[#211f1b]">
         <div className="mx-auto flex max-w-[1240px] flex-col gap-8 px-5 py-10 lg:flex-row lg:items-center lg:justify-between lg:px-8">
           <div>
-            <a href="#top" className="text-xl font-semibold tracking-[-0.05em]">
-              flipside<span className="text-[#ee642b]">.</span>
+            <a href="#top" className="flex items-center gap-2 text-xl font-semibold tracking-[-0.05em]">
+              <FlipsideMark className="size-7" />
+              Flipside
             </a>
-            <p className="mt-2 text-xs text-white/50">Good deals start with a conversation.</p>
+            <p className="mt-2 text-xs uppercase tracking-[.18em] text-[#746f67]">The other side of commerce</p>
           </div>
-          <div className="flex gap-6 text-xs text-white/60">
-            <a href="#requests" className="hover:text-white transition">Browse requests</a>
-            <a href="#how-it-works" className="hover:text-white transition">How it works</a>
-            <a href="#safety" className="hover:text-white transition">Safety</a>
+          <div className="flex gap-6 text-xs text-[#746f67]">
+            <a href="#requests" className="transition hover:text-[#ee642b]">Browse requests</a>
+            <a href="#how-it-works" className="transition hover:text-[#ee642b]">How it works</a>
+            <a href="#safety" className="transition hover:text-[#ee642b]">Safety</a>
           </div>
-          <p className="text-[11px] text-white/40">© 2026 Flipside marketplace. All rights reserved.</p>
+          <p className="text-[11px] text-[#746f67]">© 2026 Flipside marketplace. All rights reserved.</p>
         </div>
       </footer>
 
@@ -551,7 +613,7 @@ export default function FlipsideDashboard() {
               <div>
                 <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#ee642b]">Welcome back</p>
                 <h2 id="sign-in-title" className="mt-2 text-2xl font-medium tracking-[-0.04em]">
-                  Sign in to Flipside
+                  {authMode === 'sign-in' ? 'Sign in to Flipside' : 'Create your account'}
                 </h2>
               </div>
               <button
@@ -564,7 +626,22 @@ export default function FlipsideDashboard() {
               </button>
             </div>
 
+            {authNotice && <p className="mt-4 rounded-lg bg-[#fff1e9] p-3 text-sm text-[#8a3d12]">{authNotice}</p>}
+
             <form onSubmit={submitSignIn} className="mt-7">
+              {authMode === 'sign-up' && (
+                <label htmlFor="sign-up-name" className="mb-4 block text-xs font-semibold text-[#746f67] dark:text-white/70">
+                  Your name
+                  <input
+                    id="sign-up-name"
+                    autoComplete="name"
+                    required
+                    value={signUpName}
+                    onChange={(event) => setSignUpName(event.target.value)}
+                    className="mt-2 h-12 w-full rounded-[12px] border border-[#e4dfd7] bg-[#faf9f7] px-4 text-sm outline-none focus:border-[#ee642b] dark:border-white/10 dark:bg-[#212121] dark:text-white"
+                  />
+                </label>
+              )}
               <label htmlFor="sign-in-email" className="block text-xs font-semibold text-[#746f67] dark:text-white/70">
                 Email
                 <input
@@ -584,7 +661,7 @@ export default function FlipsideDashboard() {
                 <input
                   id="sign-in-password"
                   type="password"
-                  autoComplete="current-password"
+                  autoComplete={authMode === 'sign-in' ? 'current-password' : 'new-password'}
                   required
                   value={signInPassword}
                   onChange={(event) => setSignInPassword(event.target.value)}
@@ -604,9 +681,20 @@ export default function FlipsideDashboard() {
                 className="mt-6 flex w-full items-center justify-center gap-2 rounded-[12px] bg-[#ee642b] py-3.5 text-sm font-semibold text-white hover:bg-[#d9531e] disabled:opacity-50"
               >
                 {isSigningIn && <Loader2 size={16} className="animate-spin" />}
-                Sign in
+                {authMode === 'sign-in' ? 'Sign in' : 'Create account'}
               </button>
             </form>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode(authMode === 'sign-in' ? 'sign-up' : 'sign-in')
+                setSignInError('')
+                setAuthNotice('')
+              }}
+              className="mt-4 w-full text-center text-xs font-semibold text-[#ee642b] hover:underline"
+            >
+              {authMode === 'sign-in' ? 'New here? Create an account' : 'Already have an account? Sign in'}
+            </button>
           </div>
         </div>
       )}
@@ -733,6 +821,82 @@ export default function FlipsideDashboard() {
               >
                 {isSubmitting && <Loader2 size={16} className="animate-spin" />}
                 Publish request
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {selectedRequest && (
+        <div
+          className="fixed inset-0 z-50 grid place-items-center bg-[#0d0d0d]/75 p-5 backdrop-blur-md"
+          role="presentation"
+          onClick={() => setSelectedRequest(null)}
+          onKeyDown={(event) => event.key === 'Escape' && setSelectedRequest(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-[22px] bg-white p-6 text-[#211f1b] shadow-2xl dark:bg-[#171717] dark:text-white"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="offer-dialog-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#ee642b]">Marketplace request</p>
+                <h2 id="offer-dialog-title" className="mt-2 text-2xl font-medium tracking-[-0.04em]">
+                  {selectedRequest.title}
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Close offer form"
+                onClick={() => setSelectedRequest(null)}
+                className="p-1 text-xl text-[#746f67] hover:text-[#211f1b] dark:text-white/60 dark:hover:text-white"
+              >
+                ×
+              </button>
+            </div>
+            <p className="mt-3 text-sm text-[#746f67] dark:text-white/60">
+              Target budget: <strong className="text-[#211f1b] dark:text-white">{selectedRequest.budget}</strong>
+            </p>
+            {selectedRequest.description && (
+              <p className="mt-3 text-sm leading-6 text-[#746f67] dark:text-white/70">{selectedRequest.description}</p>
+            )}
+            <form onSubmit={submitOffer} className="mt-6 space-y-4">
+              <label htmlFor="offer-amount" className="block text-xs font-semibold text-[#746f67] dark:text-white/70">
+                Your offer (KES)
+                <input
+                  id="offer-amount"
+                  type="number"
+                  inputMode="decimal"
+                  min="0.01"
+                  step="0.01"
+                  required
+                  value={offerAmount}
+                  onChange={(event) => setOfferAmount(event.target.value)}
+                  className="mt-2 h-12 w-full rounded-[12px] border border-[#e4dfd7] bg-[#faf9f7] px-4 text-sm outline-none focus:border-[#ee642b] dark:border-white/10 dark:bg-[#212121] dark:text-white"
+                />
+              </label>
+              <label htmlFor="offer-notes" className="block text-xs font-semibold text-[#746f67] dark:text-white/70">
+                Note (optional)
+                <textarea
+                  id="offer-notes"
+                  rows={3}
+                  maxLength={500}
+                  value={offerNotes}
+                  onChange={(event) => setOfferNotes(event.target.value)}
+                  className="mt-2 w-full rounded-[12px] border border-[#e4dfd7] bg-[#faf9f7] p-3 text-sm outline-none focus:border-[#ee642b] dark:border-white/10 dark:bg-[#212121] dark:text-white"
+                />
+              </label>
+              {offerError && <p role="alert" className="text-xs font-medium text-rose-500">{offerError}</p>}
+              <button
+                type="submit"
+                disabled={isSubmittingOffer}
+                className="flex w-full items-center justify-center gap-2 rounded-[12px] bg-[#ee642b] py-3.5 text-sm font-semibold text-white hover:bg-[#d9531e] disabled:opacity-50"
+              >
+                {isSubmittingOffer && <Loader2 size={16} className="animate-spin" />}
+                Submit offer
               </button>
             </form>
           </div>

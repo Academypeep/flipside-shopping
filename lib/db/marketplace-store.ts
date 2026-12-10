@@ -1,218 +1,174 @@
-import { CreateOfferInput, CreateRequestInput, MarketRequest, Offer } from './types'
+import type { Category, CreateOfferInput, CreateRequestInput, MarketRequest, Offer, RequestStatus } from './types'
+import { parseBudgetAmount } from './types'
+import { createSupabaseServerClient } from '@/lib/supabase/server'
+import type { Database } from '@/lib/supabase/database.types'
 
-// Pre-seeded marketplace requests
-const INITIAL_REQUESTS: MarketRequest[] = [
-  {
-    id: 1,
-    title: 'iPhone 15 Pro 256GB',
-    category: 'Electronics',
-    location: 'Nairobi, KE',
-    budget: 'KES 92,000',
-    budgetAmount: 92000,
-    currency: 'KES',
-    offers: 8,
-    time: '2h 14m',
-    initials: 'JM',
-    color: '#e8dfd2',
-    createdAt: new Date(Date.now() - 2 * 3600 * 1000).toISOString(),
-    description: 'Looking for a clean iPhone 15 Pro in Natural Titanium, unlocked with battery health > 90%.',
-  },
-  {
-    id: 2,
-    title: 'Sony WH-1000XM5 headphones',
-    category: 'Electronics',
-    location: 'Mombasa, KE',
-    budget: 'KES 28,500',
-    budgetAmount: 28500,
-    currency: 'KES',
-    offers: 5,
-    time: '5h 42m',
-    initials: 'AK',
-    color: '#d9e4e1',
-    createdAt: new Date(Date.now() - 5 * 3600 * 1000).toISOString(),
-    description: 'Black or Silver color, box and original accessories preferred.',
-  },
-  {
-    id: 3,
-    title: '2BR apartment near Westlands',
-    category: 'Home & Living',
-    location: 'Nairobi, KE',
-    budget: 'KES 65,000 / mo',
-    budgetAmount: 65000,
-    currency: 'KES',
-    offers: 12,
-    time: '1d 3h',
-    initials: 'NW',
-    color: '#e2dfe8',
-    createdAt: new Date(Date.now() - 27 * 3600 * 1000).toISOString(),
-    description: 'Modern finishing, borehole water supply, high-speed lift, and parking space.',
-  },
-  {
-    id: 4,
-    title: 'MacBook Air M2',
-    category: 'Electronics',
-    location: 'Kisumu, KE',
-    budget: 'KES 105,000',
-    budgetAmount: 105000,
-    currency: 'KES',
-    offers: 3,
-    time: '8h 09m',
-    initials: 'SO',
-    color: '#ead8d3',
-    createdAt: new Date(Date.now() - 8 * 3600 * 1000).toISOString(),
-    description: '16GB Unified RAM, 512GB SSD preferred. Space Grey or Midnight.',
-  },
-  {
-    id: 5,
-    title: 'Genuine leather work bag',
-    category: 'Fashion',
-    location: 'Nakuru, KE',
-    budget: 'KES 8,000',
-    budgetAmount: 8000,
-    currency: 'KES',
-    offers: 7,
-    time: '14h 22m',
-    initials: 'RM',
-    color: '#dedbd0',
-    createdAt: new Date(Date.now() - 14 * 3600 * 1000).toISOString(),
-    description: 'Full-grain leather with padded compartment for a 14-inch laptop.',
-  },
-  {
-    id: 6,
-    title: 'Toyota Fielder 2015–2018',
-    category: 'Vehicles',
-    location: 'Nairobi, KE',
-    budget: 'KES 1.4M',
-    budgetAmount: 1400000,
-    currency: 'KES',
-    offers: 18,
-    time: '2d 7h',
-    initials: 'BK',
-    color: '#d8e0e8',
-    createdAt: new Date(Date.now() - 55 * 3600 * 1000).toISOString(),
-    description: 'Direct import or single owner locally used, low mileage, silver or pearl white.',
-  },
-]
+type RequestRow = Database['public']['Tables']['requests']['Row']
+type OfferRow = Database['public']['Tables']['offers']['Row']
+
+const categoryColors: Record<Category, string> = {
+  Electronics: '#dce6f0',
+  'Home & Living': '#e8dfd2',
+  Fashion: '#ead8d3',
+  Vehicles: '#d8e0e8',
+  Services: '#d9e4e1',
+}
+
+function elapsedTime(createdAt: string): string {
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(createdAt)) / 60_000))
+  if (minutes < 1) return 'Just now'
+  if (minutes < 60) return `${minutes}m ago`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours}h ago`
+  return `${Math.floor(hours / 24)}d ago`
+}
+
+function initialsFor(title: string): string {
+  const words = title.trim().split(/\s+/)
+  return `${words[0]?.[0] ?? 'R'}${words[1]?.[0] ?? words[0]?.[1] ?? ''}`.toUpperCase()
+}
+
+function toMarketRequest(row: RequestRow): MarketRequest {
+  const budgetAmount = Number(row.budget_amount)
+  const budget = new Intl.NumberFormat('en-KE', {
+    style: 'currency',
+    currency: row.currency,
+    maximumFractionDigits: 2,
+  }).format(budgetAmount)
+
+  return {
+    id: row.id,
+    title: row.title,
+    category: row.category,
+    location: row.location,
+    budget,
+    budgetAmount,
+    currency: row.currency,
+    status: row.status,
+    time: elapsedTime(row.created_at),
+    initials: initialsFor(row.title),
+    color: categoryColors[row.category],
+    createdAt: row.created_at,
+    ...(row.description ? { description: row.description } : {}),
+  }
+}
+
+function toOffer(row: OfferRow): Offer {
+  return {
+    id: row.id,
+    requestId: row.request_id,
+    amount: Number(row.amount),
+    sellerId: row.seller_id,
+    ...(row.notes ? { notes: row.notes } : {}),
+    status: row.status,
+    createdAt: row.created_at,
+  }
+}
 
 class MarketplaceStore {
-  private requests: MarketRequest[] = [...INITIAL_REQUESTS]
-  private offers = new Map<number, Offer[]>()
-  private nextId = 7
-
-  constructor() {
-    // Seed initial verified seller offers
-    this.offers.set(1, [
-      {
-        id: '9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d',
-        requestId: 1,
-        amount: 90000,
-        sellerName: 'QuickTech Gadgets',
-        notes: 'In stock now, brand new sealed box with 1-year Apple care warranty.',
-        createdAt: new Date().toISOString(),
-      },
-    ])
-  }
-
   async list(options?: {
-    category?: string
+    category?: Category
     query?: string
+    status?: RequestStatus | 'all'
     page?: number
     limit?: number
   }): Promise<{ items: MarketRequest[]; total: number; page: number; limit: number }> {
     const page = Math.max(1, options?.page ?? 1)
     const limit = Math.max(1, Math.min(50, options?.limit ?? 12))
-    const query = options?.query?.toLowerCase().trim()
-    const category = options?.category
-
-    let filtered = [...this.requests]
-
-    if (category && category !== 'All requests') {
-      filtered = filtered.filter((r) => r.category.toLowerCase() === category.toLowerCase())
-    }
-
-    if (query) {
-      filtered = filtered.filter(
-        (r) =>
-          r.title.toLowerCase().includes(query) ||
-          r.location.toLowerCase().includes(query) ||
-          (r.description && r.description.toLowerCase().includes(query)),
-      )
-    }
-
-    const total = filtered.length
     const offset = (page - 1) * limit
-    const items = filtered.slice(offset, offset + limit)
+    const supabase = await createSupabaseServerClient()
 
-    return { items, total, page, limit }
-  }
+    let request = supabase
+      .from('requests')
+      .select('*', { count: 'exact' })
+      .order('created_at', { ascending: false })
 
-  async findById(id: number): Promise<MarketRequest | null> {
-    const item = this.requests.find((r) => r.id === id)
-    return item ? { ...item } : null
-  }
-
-  async create(input: CreateRequestInput): Promise<MarketRequest> {
-    const randomColors = ['#e8dfd2', '#d9e4e1', '#e2dfe8', '#ead8d3', '#dedbd0', '#d8e0e8']
-    const color = randomColors[Math.floor(Math.random() * randomColors.length)]
-
-    // Extract initials from title or default to 'UR' (User Request)
-    const words = input.title.trim().split(/\s+/)
-    const initials = (words[0][0] + (words[1]?.[0] ?? words[0][1] ?? 'R')).toUpperCase()
-
-    const newRequest: MarketRequest = {
-      id: this.nextId++,
-      title: input.title.trim(),
-      category: input.category,
-      location: input.location.trim(),
-      budget: input.budget.trim().startsWith('KES') ? input.budget.trim() : `KES ${input.budget.trim()}`,
-      currency: 'KES',
-      offers: 0,
-      time: 'Just now',
-      initials,
-      color,
-      createdAt: new Date().toISOString(),
-      description: input.description?.trim(),
+    if (options?.status === 'all') {
+      request = request.in('status', ['open', 'completed'])
+    } else {
+      request = request.eq('status', options?.status ?? 'open')
     }
 
-    this.requests.unshift(newRequest)
-    return { ...newRequest }
+    if (options?.category) {
+      request = request.eq('category', options.category)
+    }
+
+    const query = options?.query?.trim().replace(/[%_\\]/g, '\\$&')
+    if (query) {
+      request = request.ilike('title', `%${query}%`)
+    }
+
+    const { data, error, count } = await request.range(offset, offset + limit - 1)
+    if (error) throw error
+
+    return {
+      items: (data ?? []).map(toMarketRequest),
+      total: count ?? 0,
+      page,
+      limit,
+    }
   }
 
-  async getOffers(requestId: number): Promise<Offer[]> {
-    return [...(this.offers.get(requestId) ?? [])]
+  async findById(id: string): Promise<MarketRequest | null> {
+    const supabase = await createSupabaseServerClient()
+    const { data, error } = await supabase.from('requests').select('*').eq('id', id).maybeSingle()
+    if (error) throw error
+    return data ? toMarketRequest(data) : null
   }
 
-  async addOffer(requestId: number, input: CreateOfferInput): Promise<Offer> {
-    const request = await this.findById(requestId)
-    if (!request) {
-      throw new Error(`Request with ID ${requestId} not found`)
+  async create(input: CreateRequestInput, ownerId: string): Promise<MarketRequest> {
+    const budgetAmount = parseBudgetAmount(input.budget)
+    if (budgetAmount === null) {
+      throw new Error('Enter a valid KES budget, for example 45000 or KES 45,000.')
     }
 
-    const offer: Offer = {
-      id: crypto.randomUUID(),
-      requestId,
-      amount: input.amount,
-      sellerName: input.sellerName.trim(),
-      notes: input.notes?.trim(),
-      createdAt: new Date().toISOString(),
-    }
+    const supabase = await createSupabaseServerClient()
+    const { data, error } = await supabase
+      .from('requests')
+      .insert({
+        owner_id: ownerId,
+        title: input.title,
+        category: input.category,
+        location: input.location,
+        budget_amount: budgetAmount,
+        currency: 'KES',
+        description: input.description ?? null,
+      })
+      .select('*')
+      .single()
 
-    const currentOffers = this.offers.get(requestId) ?? []
-    this.offers.set(requestId, [...currentOffers, offer])
+    if (error) throw error
+    return toMarketRequest(data)
+  }
 
-    // Update offer count on request
-    const idx = this.requests.findIndex((r) => r.id === requestId)
-    if (idx !== -1) {
-      this.requests[idx].offers += 1
-    }
+  async getOffers(requestId: string): Promise<Offer[]> {
+    const supabase = await createSupabaseServerClient()
+    const { data, error } = await supabase
+      .from('offers')
+      .select('*')
+      .eq('request_id', requestId)
+      .order('created_at', { ascending: false })
 
-    return offer
+    if (error) throw error
+    return (data ?? []).map(toOffer)
+  }
+
+  async addOffer(requestId: string, input: CreateOfferInput, sellerId: string): Promise<Offer> {
+    const supabase = await createSupabaseServerClient()
+    const { data, error } = await supabase
+      .from('offers')
+      .insert({
+        request_id: requestId,
+        seller_id: sellerId,
+        amount: input.amount,
+        notes: input.notes ?? null,
+      })
+      .select('*')
+      .single()
+
+    if (error) throw error
+    return toOffer(data)
   }
 }
 
-// Global singleton for Next.js hot reload safety
-const globalStore = globalThis as unknown as { __flipsideStore?: MarketplaceStore }
-export const marketplaceStore = globalStore.__flipsideStore ?? new MarketplaceStore()
-if (process.env.NODE_ENV !== 'production') {
-  globalStore.__flipsideStore = marketplaceStore
-}
+export const marketplaceStore = new MarketplaceStore()

@@ -1,54 +1,84 @@
-import { NextRequest, NextResponse } from 'next/server'
+import { z } from 'zod'
+
 import { errorResponse, successResponse } from '@/lib/api-response'
 import { marketplaceStore } from '@/lib/db/marketplace-store'
 import { CreateOfferInputSchema } from '@/lib/db/types'
 import { idempotencyStore } from '@/lib/idempotency'
 import { logger } from '@/lib/logger'
 import { rateLimiter } from '@/lib/rate-limit'
-import { sanitizeText } from '@/lib/sanitize'
+import { getAuthenticatedUser } from '@/lib/supabase/auth'
 
 export const dynamic = 'force-dynamic'
 
+const RequestIdSchema = z.string().uuid()
+
+async function authenticate(requestId: string) {
+  try {
+    const auth = await getAuthenticatedUser()
+    return auth.user
+  } catch (error) {
+    logger.warn('Unable to verify offers session', { requestId, error: String(error) })
+    throw new Error('AUTH_UNAVAILABLE')
+  }
+}
+
 export async function GET(
-  request: NextRequest,
+  request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
   const requestId = request.headers.get('x-request-id') ?? crypto.randomUUID()
   const { id } = await params
-  const numericId = parseInt(id, 10)
+  const parsedId = RequestIdSchema.safeParse(id)
+  if (!parsedId.success) {
+    return errorResponse('INVALID_ID', 'Request ID must be a UUID', 400, undefined, requestId)
+  }
 
-  if (isNaN(numericId) || numericId <= 0) {
-    return errorResponse('INVALID_ID', 'Request ID must be a positive integer', 400, undefined, requestId)
+  let user
+  try {
+    user = await authenticate(requestId)
+  } catch {
+    return errorResponse('AUTH_UNAVAILABLE', 'Unable to verify your session. Please try again.', 503, undefined, requestId)
+  }
+  if (!user) {
+    return errorResponse('UNAUTHORIZED', 'Sign in to view offers for this request.', 401, undefined, requestId)
   }
 
   try {
-    const requestItem = await marketplaceStore.findById(numericId)
+    const requestItem = await marketplaceStore.findById(parsedId.data)
     if (!requestItem) {
-      return errorResponse('NOT_FOUND', `Request with ID ${numericId} not found`, 404, undefined, requestId)
+      return errorResponse('NOT_FOUND', 'Request not found', 404, undefined, requestId)
     }
 
-    const offers = await marketplaceStore.getOffers(numericId)
+    const offers = await marketplaceStore.getOffers(parsedId.data)
     return successResponse(offers, { requestId, total: offers.length })
   } catch (err) {
-    logger.error('Failed to get offers', err, { requestId, id: numericId })
+    logger.error('Failed to get offers', err, { requestId, id: parsedId.data })
     return errorResponse('INTERNAL_SERVER_ERROR', 'Could not retrieve offers', 500, undefined, requestId)
   }
 }
 
 export async function POST(
-  request: NextRequest,
+  request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
   const requestId = request.headers.get('x-request-id') ?? crypto.randomUUID()
   const { id } = await params
-  const numericId = parseInt(id, 10)
-  const ip = request.headers.get('x-forwarded-for')?.split(',')[0].trim() ?? '127.0.0.1'
-
-  if (isNaN(numericId) || numericId <= 0) {
-    return errorResponse('INVALID_ID', 'Request ID must be a positive integer', 400, undefined, requestId)
+  const parsedId = RequestIdSchema.safeParse(id)
+  if (!parsedId.success) {
+    return errorResponse('INVALID_ID', 'Request ID must be a UUID', 400, undefined, requestId)
   }
 
-  // Rate limit: 20 offers per minute per IP
+  let user
+  try {
+    user = await authenticate(requestId)
+  } catch {
+    return errorResponse('AUTH_UNAVAILABLE', 'Unable to verify your session. Please try again.', 503, undefined, requestId)
+  }
+  if (!user) {
+    return errorResponse('UNAUTHORIZED', 'Sign in to submit an offer.', 401, undefined, requestId)
+  }
+
+  const ip = request.headers.get('x-forwarded-for')?.split(',')[0].trim() ?? '127.0.0.1'
   const rateLimitResult = rateLimiter.check(`post_offer_${ip}`, 20, 60_000)
   if (!rateLimitResult.success) {
     return errorResponse(
@@ -67,7 +97,7 @@ export async function POST(
     }
     const cached = idempotencyStore.get(idempotencyKey)
     if (cached) {
-      return new NextResponse(cached.body, {
+      return new Response(cached.body, {
         status: cached.statusCode,
         headers: { ...cached.headers, 'x-idempotency-replayed': 'true', 'x-request-id': requestId },
       })
@@ -80,7 +110,7 @@ export async function POST(
     body = await request.json()
   } catch {
     if (idempotencyKey) idempotencyStore.clearInFlight(idempotencyKey)
-    return errorResponse('INVALID_JSON', 'Malformed JSON payload in request body', 400, undefined, requestId)
+    return errorResponse('INVALID_JSON', 'Malformed JSON payload', 400, undefined, requestId)
   }
 
   const validation = CreateOfferInputSchema.safeParse(body)
@@ -96,14 +126,11 @@ export async function POST(
   }
 
   try {
-    const sanitizedData = {
+    const offer = await marketplaceStore.addOffer(parsedId.data, {
       ...validation.data,
-      sellerName: sanitizeText(validation.data.sellerName),
-      notes: validation.data.notes ? sanitizeText(validation.data.notes) : undefined,
-    }
-
-    const offer = await marketplaceStore.addOffer(numericId, sanitizedData)
-    logger.info('Marketplace offer posted', { requestId, id: numericId, offerId: offer.id })
+      notes: validation.data.notes ? validation.data.notes : undefined,
+    }, user.id)
+    logger.info('Marketplace offer posted', { requestId, requestIdTarget: parsedId.data, offerId: offer.id })
 
     const response = successResponse(offer, { requestId }, { status: 201 })
     if (idempotencyKey) {
@@ -115,13 +142,13 @@ export async function POST(
       )
     }
     return response
-  } catch (err: unknown) {
+  } catch (err) {
     if (idempotencyKey) idempotencyStore.clearInFlight(idempotencyKey)
-    const error = err as Error
-    if (error.message.includes('not found')) {
-      return errorResponse('NOT_FOUND', error.message, 404, undefined, requestId)
+    const message = err instanceof Error ? err.message : ''
+    if (message.includes('duplicate key')) {
+      return errorResponse('CONFLICT', 'You already submitted an offer for this request.', 409, undefined, requestId)
     }
-    logger.error('Failed to post offer', err, { requestId, id: numericId })
+    logger.error('Failed to post offer', err, { requestId, id: parsedId.data })
     return errorResponse('INTERNAL_SERVER_ERROR', 'Could not submit offer', 500, undefined, requestId)
   }
 }

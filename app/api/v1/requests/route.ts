@@ -1,7 +1,9 @@
-import { NextRequest, NextResponse } from 'next/server'
+import { NextRequest } from 'next/server'
+
 import { errorResponse, successResponse } from '@/lib/api-response'
 import { marketplaceStore } from '@/lib/db/marketplace-store'
-import { CreateRequestInputSchema } from '@/lib/db/types'
+import { CategoryEnum, CreateRequestInputSchema, type Category } from '@/lib/db/types'
+import { getAuthenticatedUser } from '@/lib/supabase/auth'
 import { idempotencyStore } from '@/lib/idempotency'
 import { logger } from '@/lib/logger'
 import { rateLimiter } from '@/lib/rate-limit'
@@ -9,16 +11,49 @@ import { sanitizeText } from '@/lib/sanitize'
 
 export const dynamic = 'force-dynamic'
 
+function parsePageValue(value: string | null, fallback: number, maximum: number): number | null {
+  if (value === null) return fallback
+  if (!/^\d+$/.test(value)) return null
+  const parsed = Number(value)
+  return parsed >= 1 && parsed <= maximum ? parsed : null
+}
+
 export async function GET(request: NextRequest) {
   const requestId = request.headers.get('x-request-id') ?? crypto.randomUUID()
   const searchParams = request.nextUrl.searchParams
-  const category = searchParams.get('category') ?? undefined
-  const query = searchParams.get('query') ?? undefined
-  const page = searchParams.get('page') ? parseInt(searchParams.get('page')!, 10) : 1
-  const limit = searchParams.get('limit') ? parseInt(searchParams.get('limit')!, 10) : 12
+  const rawCategory = searchParams.get('category')
+  const rawQuery = searchParams.get('query')
+  const page = parsePageValue(searchParams.get('page'), 1, 100_000)
+  const limit = parsePageValue(searchParams.get('limit'), 12, 50)
+  const rawStatus = searchParams.get('status') ?? 'open'
+
+  if (page === null || limit === null) {
+    return errorResponse('VALIDATION_ERROR', 'Page and limit must be positive integers within the supported range', 400, undefined, requestId)
+  }
+  if (rawQuery && rawQuery.length > 100) {
+    return errorResponse('VALIDATION_ERROR', 'Search query is too long', 400, undefined, requestId)
+  }
+  if (!['open', 'all'].includes(rawStatus)) {
+    return errorResponse('VALIDATION_ERROR', 'Status must be open or all', 400, undefined, requestId)
+  }
+
+  let category: Category | undefined
+  if (rawCategory && rawCategory !== 'All requests') {
+    const parsedCategory = CategoryEnum.safeParse(rawCategory)
+    if (!parsedCategory.success) {
+      return errorResponse('VALIDATION_ERROR', 'Unknown request category', 400, undefined, requestId)
+    }
+    category = parsedCategory.data
+  }
 
   try {
-    const result = await marketplaceStore.list({ category, query, page, limit })
+    const result = await marketplaceStore.list({
+      category,
+      query: rawQuery ?? undefined,
+      status: rawStatus === 'all' ? 'all' : 'open',
+      page,
+      limit,
+    })
     return successResponse(result.items, {
       total: result.total,
       page: result.page,
@@ -26,7 +61,7 @@ export async function GET(request: NextRequest) {
       requestId,
     })
   } catch (err) {
-    logger.error('Failed to list requests', err, { requestId, category, query })
+    logger.error('Failed to list requests', err, { requestId, category, query: rawQuery })
     return errorResponse('INTERNAL_SERVER_ERROR', 'Unable to retrieve marketplace requests', 500, undefined, requestId)
   }
 }
@@ -35,7 +70,6 @@ export async function POST(request: NextRequest) {
   const requestId = request.headers.get('x-request-id') ?? crypto.randomUUID()
   const ip = request.headers.get('x-forwarded-for')?.split(',')[0].trim() ?? '127.0.0.1'
 
-  // Apply rate limiter: 30 new requests per minute per IP
   const rateLimitResult = rateLimiter.check(`post_req_${ip}`, 30, 60_000)
   if (!rateLimitResult.success) {
     return errorResponse(
@@ -47,6 +81,18 @@ export async function POST(request: NextRequest) {
     )
   }
 
+  let user: Awaited<ReturnType<typeof getAuthenticatedUser>>['user']
+  try {
+    const auth = await getAuthenticatedUser()
+    user = auth.user
+  } catch (err) {
+    logger.warn('Unable to verify request creator session', { requestId, error: String(err) })
+    return errorResponse('AUTH_UNAVAILABLE', 'Unable to verify your session. Please try again.', 503, undefined, requestId)
+  }
+  if (!user) {
+    return errorResponse('UNAUTHORIZED', 'Sign in to publish a request.', 401, undefined, requestId)
+  }
+
   const idempotencyKey = request.headers.get('x-idempotency-key')
   if (idempotencyKey) {
     if (idempotencyStore.checkInFlight(idempotencyKey)) {
@@ -54,7 +100,7 @@ export async function POST(request: NextRequest) {
     }
     const cached = idempotencyStore.get(idempotencyKey)
     if (cached) {
-      return new NextResponse(cached.body, {
+      return new Response(cached.body, {
         status: cached.statusCode,
         headers: { ...cached.headers, 'x-idempotency-replayed': 'true', 'x-request-id': requestId },
       })
@@ -90,8 +136,8 @@ export async function POST(request: NextRequest) {
       location: sanitizeText(validation.data.location),
     }
 
-    const newRequest = await marketplaceStore.create(sanitizedData)
-    logger.info('Marketplace request created', { requestId, id: newRequest.id, title: newRequest.title })
+    const newRequest = await marketplaceStore.create(sanitizedData, user.id)
+    logger.info('Marketplace request created', { requestId, id: newRequest.id })
 
     const response = successResponse(newRequest, { requestId }, { status: 201 })
     if (idempotencyKey) {

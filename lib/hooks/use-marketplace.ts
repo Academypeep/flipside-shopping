@@ -12,7 +12,7 @@ interface MarketplaceState {
   error: string | null
 }
 
-export function useMarketplace(activeCategory: string, query: string) {
+export function useMarketplace(activeCategory: string, query: string, status: 'open' | 'all' = 'open') {
   const [state, setState] = useState<MarketplaceState>({
     items: [],
     total: 0,
@@ -24,6 +24,7 @@ export function useMarketplace(activeCategory: string, query: string) {
     setState((prev) => ({ ...prev, loading: true, error: null }))
     try {
       const params = new URLSearchParams()
+      params.set('status', status)
       if (activeCategory && activeCategory !== 'All requests') {
         params.set('category', activeCategory)
       }
@@ -59,7 +60,7 @@ export function useMarketplace(activeCategory: string, query: string) {
         error: error.message || 'An unexpected error occurred while loading requests.',
       }))
     }
-  }, [activeCategory, query])
+  }, [activeCategory, query, status])
 
   useEffect(() => {
     // Debounce search query to prevent excessive API load
@@ -70,7 +71,13 @@ export function useMarketplace(activeCategory: string, query: string) {
     return () => clearTimeout(timer)
   }, [fetchRequests])
 
-  const createRequest = async (payload: { title: string; category?: string; budget: string; location?: string }) => {
+  const createRequest = async (payload: {
+    title: string
+    category?: string
+    budget: string
+    location?: string
+    description?: string
+  }) => {
     const idempotencyKey = crypto.randomUUID()
     try {
       const res = await fetchWithRetry('/api/v1/requests', {

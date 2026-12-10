@@ -1,24 +1,30 @@
 import { NextRequest } from 'next/server'
-import { z } from 'zod'
+
 import { errorResponse, successResponse } from '@/lib/api-response'
+import { AuthCredentialsSchema } from '@/lib/db/types'
 import { logger } from '@/lib/logger'
 import { rateLimiter } from '@/lib/rate-limit'
+import { getAuthenticatedUser, toAuthUser } from '@/lib/supabase/auth'
+import { createSupabaseServerClient } from '@/lib/supabase/server'
 
 export const dynamic = 'force-dynamic'
 
-const SignInSchema = z.object({
-  email: z.string().trim().email('Please enter a valid email address'),
-  password: z.string().min(6, 'Password must be at least 6 characters'),
-})
+export async function GET(request: NextRequest) {
+  const requestId = request.headers.get('x-request-id') ?? crypto.randomUUID()
+  try {
+    const { user } = await getAuthenticatedUser()
+    return successResponse(user ? toAuthUser(user) : null, { requestId })
+  } catch (error) {
+    logger.error('Failed to retrieve authenticated session', error, { requestId })
+    return errorResponse('AUTH_UNAVAILABLE', 'Unable to verify your session.', 503, undefined, requestId)
+  }
+}
 
 export async function POST(request: NextRequest) {
   const requestId = request.headers.get('x-request-id') ?? crypto.randomUUID()
   const ip = request.headers.get('x-forwarded-for')?.split(',')[0].trim() ?? '127.0.0.1'
-
-  // Strict rate limit for auth endpoints: 5 attempts per minute per IP
   const rateLimitResult = rateLimiter.check(`auth_login_${ip}`, 5, 60_000)
   if (!rateLimitResult.success) {
-    logger.warn('Auth brute-force prevention triggered', { requestId, ip })
     return errorResponse(
       'RATE_LIMITED',
       'Too many sign-in attempts. Please try again in a few moments.',
@@ -35,38 +41,43 @@ export async function POST(request: NextRequest) {
     return errorResponse('INVALID_JSON', 'Malformed JSON payload', 400, undefined, requestId)
   }
 
-  const validation = SignInSchema.safeParse(body)
+  const validation = AuthCredentialsSchema.safeParse(body)
   if (!validation.success) {
     return errorResponse(
       'VALIDATION_ERROR',
-      'Validation failed',
+      'Enter a valid email address and a password of at least 8 characters.',
       422,
       validation.error.flatten().fieldErrors,
       requestId,
     )
   }
 
-  const { email } = validation.data
+  try {
+    const supabase = await createSupabaseServerClient()
+    const { data, error } = await supabase.auth.signInWithPassword(validation.data)
+    if (error || !data.user) {
+      logger.warn('Supabase sign-in rejected', { requestId, code: error?.code })
+      return errorResponse('INVALID_CREDENTIALS', 'Email or password is incorrect.', 401, undefined, requestId)
+    }
 
-  logger.info('User session created', { requestId, email })
-
-  const user = {
-    id: `usr_${crypto.randomUUID().slice(0, 8)}`,
-    email,
-    name: email.split('@')[0],
+    logger.info('User session created', { requestId, userId: data.user.id })
+    return successResponse(toAuthUser(data.user), { requestId })
+  } catch (error) {
+    logger.error('Supabase sign-in failed', error, { requestId })
+    return errorResponse('AUTH_UNAVAILABLE', 'Sign-in is temporarily unavailable.', 503, undefined, requestId)
   }
+}
 
-  return successResponse(
-    {
-      user,
-      token: `flipside_${crypto.randomUUID()}`,
-      expiresIn: 86400,
-    },
-    { requestId },
-    {
-      headers: {
-        'Set-Cookie': `flipside_session=${user.id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400; Secure`,
-      },
-    },
-  )
+export async function DELETE(request: NextRequest) {
+  const requestId = request.headers.get('x-request-id') ?? crypto.randomUUID()
+
+  try {
+    const supabase = await createSupabaseServerClient()
+    const { error } = await supabase.auth.signOut()
+    if (error) throw error
+    return successResponse({ signedOut: true }, { requestId })
+  } catch (error) {
+    logger.error('Supabase sign-out failed', error, { requestId })
+    return errorResponse('AUTH_UNAVAILABLE', 'Unable to sign out. Please try again.', 503, undefined, requestId)
+  }
 }

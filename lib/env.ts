@@ -5,7 +5,6 @@ const envSchema = z.object({
   PORT: z.string().default('3000'),
   NEXT_PUBLIC_APP_URL: z.string().url().default('http://localhost:3000'),
   API_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().positive().default(60),
-  SESSION_SECRET: z.string().min(16).default('development-secret-key-32-chars-long!'),
 })
 
 export type Env = z.infer<typeof envSchema>
