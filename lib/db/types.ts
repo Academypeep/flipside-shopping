@@ -9,6 +9,13 @@ export const CategoryEnum = z.enum([
 ])
 
 export type Category = z.infer<typeof CategoryEnum>
+export const IntentTypeEnum = z.enum([
+  'GOODS_SOURCING',
+  'ERRAND_DELIVERY',
+  'SERVICE_TASK',
+  'CASH_PLUS_TRADE',
+])
+export type IntentType = z.infer<typeof IntentTypeEnum>
 export const RequestStatusEnum = z.enum(['open', 'matched', 'completed', 'cancelled'])
 export type RequestStatus = z.infer<typeof RequestStatusEnum>
 
@@ -26,6 +33,12 @@ export const MarketRequestSchema = z.object({
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/),
   createdAt: z.string().datetime(),
   description: z.string().max(500).optional(),
+  intentType: IntentTypeEnum.optional(),
+  initialOfferAmount: z.number().nonnegative().optional(),
+  hasTradeSweetener: z.boolean().optional(),
+  tradeSweetenerDesc: z.string().max(250).optional(),
+  deadlineAt: z.string().datetime().nullable().optional(),
+  offerCount: z.number().int().nonnegative().optional(),
 })
 
 export type MarketRequest = z.infer<typeof MarketRequestSchema>
@@ -39,10 +52,145 @@ export const CreateRequestInputSchema = z.object({
     .min(1, 'Budget is required')
     .max(50)
     .refine((value) => parseBudgetAmount(value) !== null, 'Enter a valid KES amount'),
+  intentType: IntentTypeEnum.default('GOODS_SOURCING'),
+  initialOffer: z.string().trim().max(50).optional(),
+  tradeSweetenerDesc: z.string().trim().max(250).optional(),
+  deadlineAt: z.string().datetime({ offset: true }).optional(),
   description: z.string().trim().max(500).optional(),
+}).superRefine((value, context) => {
+  const ceiling = parseBudgetAmount(value.budget)
+  if (value.initialOffer) {
+    const offer = parseBudgetAmount(value.initialOffer)
+    if (offer === null) {
+      context.addIssue({
+        code: 'custom',
+        path: ['initialOffer'],
+        message: 'Enter a valid KES starting offer',
+      })
+    } else if (ceiling !== null && offer > ceiling) {
+      context.addIssue({
+        code: 'custom',
+        path: ['initialOffer'],
+        message: 'Starting offer cannot exceed the hard budget ceiling',
+      })
+    }
+  }
+  if (value.deadlineAt && Date.parse(value.deadlineAt) <= Date.now()) {
+    context.addIssue({
+      code: 'custom',
+      path: ['deadlineAt'],
+      message: 'Choose a deadline in the future',
+    })
+  }
 })
 
 export type CreateRequestInput = z.infer<typeof CreateRequestInputSchema>
+export type ConversationMessageType = 'text' | 'counter_offer' | 'proof_photo'
+
+export interface ConversationMessage {
+  id: string
+  conversationId: string
+  senderId: string
+  body: string
+  messageType: ConversationMessageType
+  metadata: Record<string, unknown>
+  createdAt: string
+}
+
+export const CreateConversationMessageSchema = z.object({
+  body: z.string().trim().min(1).max(4000),
+  messageType: z.enum(['text', 'counter_offer']).default('text'),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+}).superRefine((value, context) => {
+  const metadataEntries = Object.entries(value.metadata)
+  if (metadataEntries.length > 5) {
+    context.addIssue({
+      code: 'custom',
+      path: ['metadata'],
+      message: 'Too many structured offer details',
+    })
+    return
+  }
+  const allowedKeys = new Set([
+    'amount',
+    'currency',
+    'acceptsTrade',
+    'tradeTerms',
+    'estimatedDeliveryAt',
+  ])
+  for (const [key, item] of metadataEntries) {
+    if (!allowedKeys.has(key)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['metadata', key],
+        message: 'Unsupported offer detail',
+      })
+      continue
+    }
+    if (key === 'amount' && (
+      typeof item !== 'number'
+      || !Number.isFinite(item)
+      || item <= 0
+      || item > 9_999_999_999.99
+    )) {
+      context.addIssue({
+        code: 'custom',
+        path: ['metadata', key],
+        message: 'Counter-offer amount must be a positive, supported amount',
+      })
+    }
+    if (key === 'currency' && (typeof item !== 'string' || !/^[A-Z]{3}$/.test(item))) {
+      context.addIssue({
+        code: 'custom',
+        path: ['metadata', key],
+        message: 'Currency must be a three-letter code',
+      })
+    }
+    if (key === 'acceptsTrade' && typeof item !== 'boolean') {
+      context.addIssue({
+        code: 'custom',
+        path: ['metadata', key],
+        message: 'Trade acceptance must be true or false',
+      })
+    }
+    if (key === 'tradeTerms' && (typeof item !== 'string' || item.length > 250)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['metadata', key],
+        message: 'Trade terms must be 250 characters or fewer',
+      })
+    }
+    if (key === 'estimatedDeliveryAt' && item !== null && (
+      typeof item !== 'string'
+      || !z.string().datetime({ offset: true }).safeParse(item).success
+    )) {
+      context.addIssue({
+        code: 'custom',
+        path: ['metadata', key],
+        message: 'Delivery estimate must be a valid timestamp',
+      })
+    }
+  }
+  if (value.messageType === 'text' && Object.keys(value.metadata).length > 0) {
+    context.addIssue({
+      code: 'custom',
+      path: ['metadata'],
+      message: 'Text messages cannot include structured offer details',
+    })
+  }
+  if (value.messageType === 'counter_offer') {
+    const amount = value.metadata.amount
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+      context.addIssue({
+        code: 'custom',
+        path: ['metadata', 'amount'],
+        message: 'Counter-offer amount must be a positive number',
+      })
+    }
+  }
+})
+
+export type CreateConversationMessageInput = z.infer<typeof CreateConversationMessageSchema>
 
 export const OfferSchema = z.object({
   id: z.string().uuid(),

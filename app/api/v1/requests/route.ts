@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server'
 
 import { errorResponse, successResponse } from '@/lib/api-response'
 import { marketplaceStore } from '@/lib/db/marketplace-store'
-import { CategoryEnum, CreateRequestInputSchema, type Category } from '@/lib/db/types'
+import { CategoryEnum, CreateRequestInputSchema, IntentTypeEnum, type Category, type IntentType } from '@/lib/db/types'
 import { getAuthenticatedUser } from '@/lib/supabase/auth'
 import { idempotencyStore } from '@/lib/idempotency'
 import { logger } from '@/lib/logger'
@@ -22,6 +22,7 @@ export async function GET(request: NextRequest) {
   const requestId = request.headers.get('x-request-id') ?? crypto.randomUUID()
   const searchParams = request.nextUrl.searchParams
   const rawCategory = searchParams.get('category')
+  const rawIntentType = searchParams.get('intentType')
   const rawQuery = searchParams.get('query')
   const page = parsePageValue(searchParams.get('page'), 1, 100_000)
   const limit = parsePageValue(searchParams.get('limit'), 12, 50)
@@ -45,10 +46,19 @@ export async function GET(request: NextRequest) {
     }
     category = parsedCategory.data
   }
+  let intentType: IntentType | undefined
+  if (rawIntentType) {
+    const parsedIntentType = IntentTypeEnum.safeParse(rawIntentType)
+    if (!parsedIntentType.success) {
+      return errorResponse('VALIDATION_ERROR', 'Unknown intent type', 400, undefined, requestId)
+    }
+    intentType = parsedIntentType.data
+  }
 
   try {
     const result = await marketplaceStore.list({
       category,
+      intentType,
       query: rawQuery ?? undefined,
       status: rawStatus === 'all' ? 'all' : 'open',
       page,
@@ -93,7 +103,13 @@ export async function POST(request: NextRequest) {
     return errorResponse('UNAUTHORIZED', 'Sign in to publish a request.', 401, undefined, requestId)
   }
 
-  const idempotencyKey = request.headers.get('x-idempotency-key')
+  const rawIdempotencyKey = request.headers.get('x-idempotency-key')
+  if (rawIdempotencyKey && !/^[\w-]{8,128}$/.test(rawIdempotencyKey)) {
+    return errorResponse('VALIDATION_ERROR', 'Invalid idempotency key', 400, undefined, requestId)
+  }
+  const idempotencyKey = rawIdempotencyKey
+    ? `${user.id}:create-request:${rawIdempotencyKey}`
+    : null
   if (idempotencyKey) {
     if (idempotencyStore.checkInFlight(idempotencyKey)) {
       return errorResponse('CONFLICT', 'A request with this idempotency key is already in flight', 409, undefined, requestId)
@@ -134,6 +150,9 @@ export async function POST(request: NextRequest) {
       title: sanitizeText(validation.data.title),
       description: validation.data.description ? sanitizeText(validation.data.description) : undefined,
       location: sanitizeText(validation.data.location),
+      tradeSweetenerDesc: validation.data.tradeSweetenerDesc
+        ? sanitizeText(validation.data.tradeSweetenerDesc)
+        : undefined,
     }
 
     const newRequest = await marketplaceStore.create(sanitizedData, user.id)

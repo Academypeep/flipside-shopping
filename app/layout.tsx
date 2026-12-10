@@ -3,8 +3,8 @@ import type { Metadata, Viewport } from 'next'
 import './globals.css'
 
 export const metadata: Metadata = {
-  title: 'Flipside — Make the first move',
-  description: 'A smarter reverse marketplace for finding what you need and making the right offer.',
+  title: 'Flipside — The other side of commerce',
+  description: 'State what you need and your spending ceiling. Let fulfillers make the offer.',
   generator: 'Flipside',
   icons: {
     icon: [
@@ -26,11 +26,8 @@ export const metadata: Metadata = {
 }
 
 export const viewport: Viewport = {
-  colorScheme: 'light dark',
-  themeColor: [
-    { media: '(prefers-color-scheme: light)', color: 'white' },
-    { media: '(prefers-color-scheme: dark)', color: 'black' },
-  ],
+  colorScheme: 'dark',
+  themeColor: '#090b10',
 }
 
 export default function RootLayout({

@@ -49,8 +49,14 @@ export async function GET(
       return errorResponse('NOT_FOUND', 'Request not found', 404, undefined, requestId)
     }
 
-    const offers = await marketplaceStore.getOffers(parsedId.data)
-    return successResponse(offers, { requestId, total: offers.length })
+    const [offers, ownerId] = await Promise.all([
+      marketplaceStore.getOffers(parsedId.data),
+      marketplaceStore.getRequestOwnerId(parsedId.data),
+    ])
+    return successResponse(
+      { offers, canAccept: ownerId === user.id },
+      { requestId, total: offers.length },
+    )
   } catch (err) {
     logger.error('Failed to get offers', err, { requestId, id: parsedId.data })
     return errorResponse('INTERNAL_SERVER_ERROR', 'Could not retrieve offers', 500, undefined, requestId)
@@ -90,7 +96,13 @@ export async function POST(
     )
   }
 
-  const idempotencyKey = request.headers.get('x-idempotency-key')
+  const rawIdempotencyKey = request.headers.get('x-idempotency-key')
+  if (rawIdempotencyKey && !/^[\w-]{8,128}$/.test(rawIdempotencyKey)) {
+    return errorResponse('VALIDATION_ERROR', 'Invalid idempotency key', 400, undefined, requestId)
+  }
+  const idempotencyKey = rawIdempotencyKey
+    ? `${user.id}:create-offer:${parsedId.data}:${rawIdempotencyKey}`
+    : null
   if (idempotencyKey) {
     if (idempotencyStore.checkInFlight(idempotencyKey)) {
       return errorResponse('CONFLICT', 'An offer with this idempotency key is already in flight', 409, undefined, requestId)
@@ -145,6 +157,15 @@ export async function POST(
   } catch (err) {
     if (idempotencyKey) idempotencyStore.clearInFlight(idempotencyKey)
     const message = err instanceof Error ? err.message : ''
+    if (message === 'REQUEST_NOT_FOUND') {
+      return errorResponse('NOT_FOUND', 'Request not found.', 404, undefined, requestId)
+    }
+    if (message === 'OFFER_OVER_CEILING') {
+      return errorResponse('VALIDATION_ERROR', 'An offer cannot exceed the request ceiling.', 422, undefined, requestId)
+    }
+    if (message === 'REQUEST_NOT_OPEN' || message === 'CANNOT_OFFER_OWN_REQUEST') {
+      return errorResponse('CONFLICT', 'This request is not available for your offer.', 409, undefined, requestId)
+    }
     if (message.includes('duplicate key')) {
       return errorResponse('CONFLICT', 'You already submitted an offer for this request.', 409, undefined, requestId)
     }

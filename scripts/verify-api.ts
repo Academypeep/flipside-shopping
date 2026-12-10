@@ -1,5 +1,6 @@
 import {
   CreateOfferInputSchema,
+  CreateConversationMessageSchema,
   CreateRequestInputSchema,
   MarketRequestSchema,
   OfferSchema,
@@ -64,6 +65,38 @@ async function runTests() {
 
   assert(CreateOfferInputSchema.safeParse({ amount: 1250, notes: 'Available this week.' }).success, 'Offer input accepts a positive amount and note')
   assert(!CreateOfferInputSchema.safeParse({ amount: 0 }).success, 'Offer input rejects non-positive amounts')
+  assert(CreateConversationMessageSchema.safeParse({
+    body: 'I can deliver it tomorrow.',
+  }).success, 'Conversation input accepts a text message')
+  assert(CreateConversationMessageSchema.safeParse({
+    body: 'I can source it for KES 7,500.',
+    messageType: 'counter_offer',
+    metadata: {
+      amount: 7500,
+      currency: 'KES',
+      acceptsTrade: false,
+      tradeTerms: '',
+      estimatedDeliveryAt: null,
+    },
+  }).success, 'Conversation input accepts a structured counter-offer')
+  assert(!CreateConversationMessageSchema.safeParse({
+    body: 'Counter',
+    messageType: 'counter_offer',
+    metadata: { amount: 10_000_000_000 },
+  }).success, 'Conversation input rejects unsupported counter-offer amounts')
+  assert(!CreateConversationMessageSchema.safeParse({
+    body: 'Counter',
+    messageType: 'counter_offer',
+    metadata: { amount: 100, proofUrl: 'https://example.test/proof.jpg' },
+  }).success, 'Conversation input rejects unconfigured proof attachment metadata')
+  assert(!CreateConversationMessageSchema.safeParse({
+    body: 'Text',
+    metadata: { amount: 100 },
+  }).success, 'Conversation input rejects structured offer fields on plain text')
+  assert(!CreateConversationMessageSchema.safeParse({
+    body: 'Proof',
+    messageType: 'proof_photo',
+  }).success, 'Conversation input rejects proof-photo messages until uploads are configured')
   assert(OfferSchema.safeParse({
     id: requestId,
     requestId,
